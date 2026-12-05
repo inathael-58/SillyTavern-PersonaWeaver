@@ -453,6 +453,52 @@ export function buildEvolvePrompt({ lang, size, name, sections, transcript, gend
     return { systemPrompt: systemFor(lang), prompt };
 }
 
+/**
+ * Grow: the player started with a sparse persona on purpose, to stay free; the story has since
+ * given it a direction. Write the next, more detailed stage of the same person, with the new
+ * detail concentrated on the thread that grew. It becomes a new persona with the same name.
+ * @param {object} p
+ * @param {string} [p.focus] what grew, in the author's words; empty: the model finds it in the story
+ * @param {string} [p.size] the size of the grown sheet (usually one step above the seed's)
+ * @param {string} [p.transcript] the recent story; may be empty when the focus says enough
+ */
+export function buildGrowPrompt({ lang, size, name, sections, transcript, focus, charCard, premise, gender, pronouns, nameInfo }) {
+    const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
+    const specs = blockSpecs(size);
+    const f = String(focus ?? '').trim();
+    const story = String(transcript ?? '').trim();
+    const keys = [...SECTION_KEYS, 'title', 'summary'];
+    const parts = [`PERSONA NAME (stays the same): ${maskMacros(name || '(unnamed)')}`];
+    const id = identityBlock(gender, pronouns, lang);
+    if (id) parts.push(id);
+    if (String(premise ?? '').trim()) parts.push(`ORIGINAL CONCEPT (still true unless the story changed it):\n${maskMacros(premise)}`);
+    const nib = nameInfoBlock(nameInfo);
+    if (nib) parts.push(`${nib} Keep the name's meaning and gimmick.`);
+    parts.push(`SEED PERSONA (the player kept it sparse on purpose, to stay free while the story found its shape):\n${maskMacros(draft)}`);
+    const cc = charBlock(charCard, premise);
+    if (cc) parts.push(`${cc}\n(Background: keep [[user]] consistent with this world and role.)`);
+    if (story) parts.push(`THE STORY SO FAR (most recent part, oldest first; [[user]]'s lines are the player's own):\n${maskMacros(story)}`);
+    parts.push(f
+        ? `WHAT HAS GROWN (the author's own words; this is where the new detail goes):\n${maskMacros(f)}`
+        : 'WHAT HAS GROWN: not named by the author. Find the one or two threads the story has developed most around [[user]] that the seed does not cover yet (a bond, a power, a past coming to light, a role taken on, a goal, a wound, a new way of acting) and grow those.');
+
+    parts.push(
+        'Write the NEXT STAGE of this persona: the same person, same name, now more detailed where the story has given them a direction. It will be saved as a separate persona next to the seed, so write a complete sheet, not a patch.\n'
+        + '- Keep every fact of the seed that the story has not changed, and keep the seed\'s voice. Where the story changed a fact, the story wins.\n'
+        + '- Put the new detail into WHAT HAS GROWN: most new words go there, spread over the blocks where it shows (what [[user]] wants and fears now, how it shows in their voice and lines, what each side now knows, how turns should be written). Every other block only sharpens to agree with it.\n'
+        + '- Grow only from what the story and the author establish: events, choices, the player\'s own lines. Small connecting details that follow from them are fine; invented backstory on threads the story never touched is not. Leave untouched areas as open as the seed left them.\n'
+        + `${story ? '- SAMPLES: keep seed lines that still fit; show the grown side with lines in the player\'s real voice, quoting or condensing their own lines from the story where one fits.\n' : ''}`
+        + 'Block formats:\n'
+        + `${SECTION_KEYS.map(k => specs[k]).join('\n')}\n`
+        + `${gender || String(pronouns ?? '').trim() ? 'CORE opens with [[user]]\'s gender and pronouns in a few words.\n' : ''}`
+        + 'TITLE: 2-5 words naming this stage, so the player can tell it from the seed in the persona list (e.g. "Heir of the Broken Blade", "after the coronation"). No quotes, no name.\n'
+        + 'SUMMARY: one short line per grown thread: what grew and which moment in the story caused it.\n\n'
+        + `${budgetLine(size)} TITLE and SUMMARY do not count toward it.\n\n`
+        + `Output exactly this format and nothing else:\n${blockFormat(keys)}`,
+    );
+    return { systemPrompt: systemFor(lang), prompt: parts.join('\n\n'), keys };
+}
+
 /** Lore: move backstory and secrets out of the always-on persona into keyword-triggered entries. */
 export function buildLorePrompt({ lang, size, name, notes, sections, charCard, premise, gender, pronouns, nameInfo }) {
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);

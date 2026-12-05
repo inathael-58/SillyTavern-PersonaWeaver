@@ -596,3 +596,45 @@ test('thinking models: reasoning with no answer is detected, answers are kept', 
     assert.equal(thinkingBudget(8000), THINKING_CAP);
     assert.equal(thinkingBudget(20000), 20000);
 });
+
+test('grow: next size up, stage-aware lorebook names, clean stage titles', async () => {
+    const { nextSize, cleanStageTitle } = await import('../core.js');
+    assert.equal(nextSize('lean'), 'standard');
+    assert.equal(nextSize('standard'), 'rich');
+    assert.equal(nextSize('rich'), 'rich');
+    assert.equal(nextSize('nope'), 'standard');
+
+    assert.equal(loreBookName('Mira'), 'PW - Mira');
+    assert.equal(loreBookName('Mira', 'Heir of the Blade'), 'PW - Mira (Heir of the Blade)');
+    assert.equal(loreBookName('Mira', ' a/b (c) '), 'PW - Mira (ab c)');
+    assert.equal(loreBookName('Mira', '   '), 'PW - Mira');
+
+    assert.equal(cleanStageTitle('"Heir of the Blade"\nsecond line'), 'Heir of the Blade');
+    assert.equal(cleanStageTitle('- **after the coronation**'), 'after the coronation');
+    assert.equal(cleanStageTitle(''), '');
+    assert.ok(cleanStageTitle('x'.repeat(80)).length <= 40);
+});
+
+test('grow prompt: seed kept sparse on purpose, focus gets the detail, full sheet plus title and summary', async () => {
+    const { buildGrowPrompt } = await import('../prompts.js');
+    const g = buildGrowPrompt({
+        lang: 'en', size: 'rich', name: 'Mira', sections: { core: 'A drifter who owes {{char}}.' },
+        transcript: 'Mira: I will learn the blade.\n{{char}}: Then kneel.', focus: 'her apprenticeship to {{char}}',
+        charCard: { name: 'Ren', text: '{{char}} is a swordmaster', greeting: '' }, gender: 'female',
+    });
+    for (const s of [g.systemPrompt, g.prompt]) assert.ok(!/\{\{\s*(user|char)\s*\}\}/i.test(s), 'live macro leaked');
+    assert.ok(g.prompt.includes('SEED PERSONA') && g.prompt.includes('sparse on purpose'));
+    assert.ok(g.prompt.includes('WHAT HAS GROWN') && g.prompt.includes('her apprenticeship to [[char]]'));
+    assert.ok(g.prompt.includes('THE STORY SO FAR') && g.prompt.includes('Then kneel.'));
+    assert.ok(g.prompt.includes(`under about ${SIZES.rich.tokens} tokens`));
+    for (const k of ['CORE', 'LOOK', 'TENSION', 'VOICE', 'SAMPLES', 'ASYMMETRY', 'RULES', 'TITLE', 'SUMMARY']) assert.ok(g.prompt.includes(`<<${k}>>`), k);
+    assert.deepEqual(g.keys.slice(-2), ['title', 'summary']);
+    assert.ok(g.prompt.includes('FEMALE'));
+    assert.ok(g.prompt.includes('as open as the seed left them'));
+
+    // No focus: the model finds the thread; no story: no request to quote the player.
+    const open = buildGrowPrompt({ lang: 'th', size: 'standard', name: 'Mira', sections: { core: 'c' }, transcript: '', focus: 'ความผูกพันกับอาจารย์' });
+    assert.ok(!open.prompt.includes('THE STORY SO FAR') && !open.prompt.includes('quoting or condensing'));
+    const found = buildGrowPrompt({ lang: 'en', size: 'standard', name: 'Mira', sections: { core: 'c' }, transcript: 'x', focus: '' });
+    assert.ok(found.prompt.includes('not named by the author'));
+});
