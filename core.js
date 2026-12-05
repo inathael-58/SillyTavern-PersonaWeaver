@@ -46,6 +46,13 @@ export function sizeSpec(size) {
     return SIZES[sizeKey(size)];
 }
 
+/** One size up, for a persona that grows: lean -> standard -> rich (rich stays rich). */
+export function nextSize(size) {
+    const order = Object.keys(SIZES);
+    const i = order.indexOf(sizeKey(size));
+    return order[Math.min(i + 1, order.length - 1)];
+}
+
 /** Keep at most `max` non-empty lines. Used on model output for the list-shaped layers. */
 export function capLines(text, max) {
     const lines = String(text ?? '').split('\n').map(l => l.trimEnd()).filter(l => l.trim());
@@ -685,9 +692,23 @@ export function formatStats(stats) {
 // Lorebook helpers
 // ---------------------------------------------------------------------------
 
-export function loreBookName(personaName) {
-    const clean = String(personaName ?? '').replace(/[\\/:*?"<>|]/g, '').trim() || 'Persona';
-    return `PW - ${clean}`;
+const FILE_UNSAFE = /[\\/:*?"<>|]/g;
+
+/**
+ * `PW - <name>`. A grown persona shares its name with the one it grew from, so its book
+ * carries the stage title too (`PW - <name> (<stage>)`) and never overwrites the original's.
+ */
+export function loreBookName(personaName, stage = '') {
+    const clean = String(personaName ?? '').replace(FILE_UNSAFE, '').trim() || 'Persona';
+    const tag = String(stage ?? '').replace(FILE_UNSAFE, '').replace(/[()]/g, '').replace(/\s+/g, ' ').trim();
+    return tag ? `PW - ${clean} (${tag})` : `PW - ${clean}`;
+}
+
+/** A short stage title from model output: first line, no quotes or bullets, at most 40 characters. */
+export function cleanStageTitle(text) {
+    const line = String(text ?? '').split('\n').map(l => l.trim()).find(Boolean) ?? '';
+    const t = line.replace(/^(?:[-•*]|\d+[.)])\s*/, '').replace(/^\*\*|\*\*$/g, '').replace(/^["“'‘「]+|["”'’」]+$/g, '').trim();
+    return t.length > 40 ? `${t.slice(0, 39).trimEnd()}…` : t;
 }
 
 export function loreEntryFields(entry, index = 0) {

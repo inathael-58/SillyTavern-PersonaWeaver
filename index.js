@@ -1,7 +1,8 @@
 // Persona Weaver — SillyTavern extension.
 // Turns a rough persona into a layered one (inner conflict, voice samples, asymmetric knowledge,
-// turn-writing rules), mines your real chat style, evolves the persona after an arc, and can
-// move backstory/secrets into a keyword-triggered lorebook.
+// turn-writing rules), mines your real chat style, evolves the persona after an arc (or grows a
+// sparse one into a new, more detailed persona with the same name), and can move backstory/secrets
+// into a keyword-triggered lorebook.
 
 import {
     characters,
@@ -33,7 +34,7 @@ import { STRINGS, fmt, resolveUiLang } from './i18n.js';
 import * as prompts from './prompts.js';
 
 const MODULE = 'persona_weaver';
-const VERSION = '0.8.11'; // keep in sync with manifest.json
+const VERSION = '0.9.0'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 /** Every file of the extension, so a hard refresh can replace all of them in the browser cache. */
 const FILES = ['index.js', 'api.js', 'core.js', 'prompts.js', 'i18n.js', 'diagnostics.js', 'theme-palette.js', 'style.css', 'manifest.json'];
@@ -96,6 +97,12 @@ const state = {
     selectAfter: true,
     msgCount: DEFAULTS.messages,
     evolve: null,
+    evolveKind: 'adjust', // 'adjust': patch this persona | 'grow': grow it into a new persona with the same name
+    growFrom: null, // 'active' | 'draft'; null = the active persona when there is one
+    growFocus: '', // what has grown, in the author's words; empty = find it in the story
+    growSize: null, // size of the grown sheet; null = one step above the current size
+    grow: null, // the grown sheet, waiting to be opened in the editor
+    branch: null, // { title, fromName, fromAvatar, lorebook }: the new persona grows out of another one
     history: [],
     lastRaw: '',
     charSel: null, // '' = no character, '@current' = this chat's character, else a character avatar
@@ -681,6 +688,114 @@ function applyEvolve() {
     state.mode = 'weave';
 }
 
+function growFrom() {
+    if (state.growFrom === 'draft' || (state.growFrom === null && !hasActivePersona())) return 'draft';
+    return hasActivePersona() ? 'active' : 'draft';
+}
+
+function growSize() {
+    return state.growSize ? core.sizeKey(state.growSize) : core.nextSize(sizeNow());
+}
+
+/** The persona that grows: the active one as saved, or the sheet in the editor. */
+function growSeed() {
+    if (growFrom() === 'active') {
+        return {
+            sections: core.parsePersona(power_user.persona_description),
+            name: String(name1 ?? '').trim(),
+            avatar: user_avatar,
+            lorebook: power_user.persona_descriptions?.[user_avatar]?.lorebook ?? '',
+        };
+    }
+    const fromActive = state.target === 'active' && hasActivePersona();
+    return {
+        sections: { ...state.sections },
+        name: personaName(),
+        avatar: fromActive ? user_avatar : state.branch?.fromAvatar ?? '',
+        lorebook: fromActive ? power_user.persona_descriptions?.[user_avatar]?.lorebook ?? '' : state.branch?.lorebook ?? '',
+    };
+}
+
+/**
+ * Grow: write the next, more detailed stage of a sparse persona from the story so far,
+ * with the detail going where the story has taken it. Opened later as a new persona with the same name.
+ */
+async function grow() {
+    await run(async () => {
+        const t = ui();
+        const seed = growSeed();
+        if (!hasSections(seed.sections)) throw new Error(t.evolveNeedPersona);
+        const transcript = core.buildTranscript(chat, {
+            maxMessages: state.msgCount,
+            userName: name1,
+            charName: name2,
+        });
+        if (!transcript && !state.growFocus.trim()) throw new Error(t.growNeedStory);
+
+        const size = growSize();
+        const card = currentCharCard();
+        const p = prompts.buildGrowPrompt({
+            lang: concreteLang(),
+            size,
+            name: seed.name,
+            sections: seed.sections,
+            transcript,
+            focus: state.growFocus,
+            // Mid-story, the opening scene is old news; the card still sets the world and the role.
+            charCard: card ? { ...card, greeting: '' } : undefined,
+            premise: state.premise,
+            gender: state.gender,
+            pronouns: state.pronouns,
+            nameInfo: activeNameInfo(),
+        });
+        const task = fmt(t.task_grow, { name: seed.name, size: t['sizeShort_' + size] });
+        const raw = await callModel(p, settings().weaveTokens, task);
+        const parsed = core.parseTagged(raw, p.keys);
+        if (!SECTION_KEYS.some(k => parsed[k])) throw new Error(t.errFormat);
+
+        const grown = { ...seed.sections };
+        for (const k of SECTION_KEYS) if (parsed[k]) grown[k] = tidy(core.fitLayer(k, parsed[k], size));
+        state.grow = {
+            seed,
+            sections: grown,
+            changed: core.changedKeys(seed.sections, grown),
+            size,
+            title: core.cleanStageTitle(tidy(parsed.title ?? '')),
+            summary: parsed.summary ? tidy(parsed.summary) : '',
+        };
+    });
+}
+
+/** Put the grown sheet in the editor as a new persona with the seed's name, ready to review and save. */
+function openGrown() {
+    const g = state.grow;
+    if (!g) return;
+    pushHistory();
+    state.sections = { ...g.sections };
+    state.target = 'new';
+    state.name = g.seed.name;
+    state.branch = { title: g.title, fromName: g.seed.name, fromAvatar: g.seed.avatar ?? '', lorebook: g.seed.lorebook ?? '' };
+    state.lore = [];
+    if (sizeNow() !== g.size) {
+        settings().size = g.size;
+        saveSettingsDebounced();
+        syncSettingsApi();
+    }
+    state.grow = null;
+    state.mode = 'weave';
+    state.collapsed.weave = false;
+    const t = ui();
+    toastr.success(fmt(t.growOpened, { name: g.seed.name, size: t['sizeShort_' + g.size] }), t.title);
+}
+
+/** The lorebook a new persona writes to. A grown one never shares the book of the persona it grew from. */
+function bookNameFor(name) {
+    if (!state.branch) return core.loreBookName(name);
+    let book = core.loreBookName(name, state.branch.title || ui().growDefaultTitle);
+    if (book === state.branch.lorebook || book === core.loreBookName(name)) book = core.loreBookName(name, `${state.branch.title || ui().growDefaultTitle} 2`);
+    return book;
+}
+
 function undo() {
     const last = state.history.pop();
     if (!last) return;
@@ -688,10 +803,18 @@ function undo() {
     state.lore = last.lore;
 }
 
-async function writeLorebook(name, entries) {
-    const book = core.loreBookName(name);
-    const exists = Array.isArray(world_names) && world_names.includes(book);
-    const data = (exists ? await loadWorldInfo(book) : null) ?? { entries: {} };
+/**
+ * Write entries to a lorebook. `seedFrom`: a book to start from when this one does not exist yet,
+ * so a grown persona keeps the lore of the persona it grew from and adds its own.
+ */
+async function writeLorebook(book, entries, seedFrom = '') {
+    const known = Array.isArray(world_names) ? world_names : [];
+    let data = known.includes(book) ? await loadWorldInfo(book) : null;
+    if (!data && seedFrom && seedFrom !== book && known.includes(seedFrom)) {
+        const src = await loadWorldInfo(seedFrom);
+        if (src?.entries) data = structuredClone(src);
+    }
+    data ??= { entries: {} };
     if (!data.entries) data.entries = {};
 
     // Re-saving updates entries with the same title instead of duplicating them.
@@ -723,18 +846,25 @@ function updateActivePersona(text, book) {
     setPersonaDescription();
 }
 
-async function createNewPersona(name, text, book) {
+/**
+ * Create a persona. With `branch`, it grows out of another one: the stage title goes into the
+ * persona's title (two personas share the name, the title tells them apart) and the avatar is copied.
+ */
+async function createNewPersona(name, text, book, branch = null) {
     const ctx = getContext();
-    const result = await ctx.executeSlashCommandsWithOptions(
-        `/persona-create name="${slashEscape(name)}" select=false`,
-        { handleParserErrors: true, handleExecutionErrors: true },
-    );
+    let cmd = `/persona-create name="${slashEscape(name)}" select=false`;
+    if (branch?.title) cmd += ` title="${slashEscape(branch.title)}"`;
+    if (branch?.fromAvatar && power_user.personas?.[branch.fromAvatar]) {
+        cmd += ` avatar="${slashEscape(`User Avatars/${branch.fromAvatar}`)}" avatarPromptResize=false`;
+    }
+    const result = await ctx.executeSlashCommandsWithOptions(cmd, { handleParserErrors: true, handleExecutionErrors: true });
     const avatarId = String(result?.pipe ?? '').trim();
     const d = power_user.persona_descriptions?.[avatarId];
     if (!avatarId || !d) throw new Error(ui().createFailed);
 
     d.description = text;
     if (book) d.lorebook = book;
+    if (branch?.title) d.title = branch.title;
     saveSettingsDebounced();
     await getUserAvatars(true, avatarId);
     if (state.selectAfter) await setUserAvatar(avatarId);
@@ -758,7 +888,8 @@ async function save() {
                 .map(e => ({ title: e.title.trim(), keys: core.splitKeys(e.keysText), content: e.content.trim() }))
                 .filter(e => e.title && e.keys.length && e.content);
             if (entries.length) {
-                book = await writeLorebook(name, entries);
+                const branch = state.target === 'new' ? state.branch : null;
+                book = await writeLorebook(state.target === 'new' ? bookNameFor(name) : core.loreBookName(name), entries, branch?.lorebook ?? '');
                 toastr.success(fmt(t.loreSavedOk, { name: book, n: entries.length }), t.title);
             }
         }
@@ -768,8 +899,11 @@ async function save() {
             try { await eventSource.emit(event_types.PERSONA_UPDATED, user_avatar); } catch { /* optional */ }
             toastr.success(fmt(t.updatedOk, { name }), t.title);
         } else {
-            await createNewPersona(name, text, book);
-            toastr.success(fmt(t.createdOk, { name }), t.title);
+            const branch = state.branch;
+            // A grown persona without new entries keeps the lorebook of the one it grew from.
+            await createNewPersona(name, text, book || branch?.lorebook || '', branch);
+            toastr.success(branch ? fmt(t.growSaved, { name, title: branch.title || t.growDefaultTitle }) : fmt(t.createdOk, { name }), t.title);
+            state.branch = null;
         }
     });
 }
@@ -986,6 +1120,23 @@ function refreshMeaningCard() {
     }
 }
 
+/** Shown while the new persona is a grown stage of another one: its title, and a way out. */
+function branchNotice(dis) {
+    const b = state.branch;
+    if (!b) return '';
+    const t = ui();
+    const renamed = state.name.trim() && state.name.trim() !== b.fromName;
+    return `
+<div class="pw-role pw-branch">
+  <div class="pw-role-head"><i class="fa-solid fa-code-branch"></i> <b>${esc(fmt(t.branchOf, { name: b.fromName }))}</b></div>
+  <label class="pw-meaning-row"><small>${esc(t.branchTitleLabel)}</small>
+    <input class="text_pole" data-field="branchTitle" value="${esc(b.title)}" placeholder="${esc(t.growDefaultTitle)}" ${dis}>
+  </label>
+  <small class="pw-hint">${esc(renamed ? t.branchRenamed : t.branchHint)}</small>
+  <button class="menu_button pw-mini" data-act="branchClear" ${dis}><i class="fa-solid fa-link-slash"></i> ${esc(t.branchClear)}</button>
+</div>`;
+}
+
 function nameBlock(dis) {
     const t = ui();
     if (state.target !== 'new') {
@@ -1012,6 +1163,7 @@ function nameBlock(dis) {
     <label class="pw-inline">${esc(t.nameSourceLabel)} <select class="text_pole" data-field="nameSource" ${dis}>${srcOpts}</select></label>
     <label class="pw-check"><input type="checkbox" data-field="namesWithWeave" ${settings().namesWithWeave ? 'checked' : ''} ${dis}> ${esc(t.nameWithWeave)}</label>
   </div>
+  ${branchNotice(dis)}
   ${state.names.length ? `<div class="pw-names">${chips}</div>` : ''}
   ${meaningCard(dis)}
   <label class="pw-check pw-small"><input type="checkbox" data-field="selectAfter" ${state.selectAfter ? 'checked' : ''}> ${esc(t.selectAfter)}</label>
@@ -1052,7 +1204,8 @@ ${nameBlock(dis)}
     const lore = `
 <label class="pw-check"><input type="checkbox" data-field="loreOn" ${state.loreOn ? 'checked' : ''}> ${esc(t.loreToggle)}</label>
 ${state.loreOn ? `
-<div class="pw-hint">${esc(fmt(t.loreHint, { name: core.loreBookName(personaName()) }))}</div>
+<div class="pw-hint">${esc(fmt(t.loreHint, { name: state.target === 'new' ? bookNameFor(personaName()) : core.loreBookName(personaName()) }))}</div>
+${state.target === 'new' && state.branch?.lorebook ? `<small class="pw-hint">${esc(fmt(t.branchLore, { book: state.branch.lorebook }))}</small>` : ''}
 <button class="menu_button" data-act="loreGen" ${dis}><i class="fa-solid fa-book"></i> ${esc(t.loreGenerate)}</button>
 ${state.lore.map((e, i) => loreEditor(e, i, dis)).join('')}` : ''}`;
 
@@ -1084,8 +1237,89 @@ function mineBody(dis) {
 ${stats ? `<pre class="pw-stats">${esc(core.formatStats(stats))}</pre>` : `<p class="pw-hint">${esc(t.mineNoChat)} ${esc(t.mineFresh)}</p>`}`;
 }
 
+/** Evolve has two kinds: adjust this persona in place, or grow it into a new one with the same name. */
+function evolveKindSwitch(dis) {
+    const t = ui();
+    const seg = (v, icon, label, sub) => `
+<label class="pw-seg-opt ${state.evolveKind === v ? 'on' : ''}">
+  <input type="radio" name="pw_evkind" value="${v}" data-field="evolveKind" ${state.evolveKind === v ? 'checked' : ''} ${dis}>
+  <i class="fa-solid ${icon}"></i>
+  <span class="pw-seg-text"><span>${esc(label)}</span><small class="pw-seg-sub">${esc(sub)}</small></span>
+</label>`;
+    return `
+<div class="pw-seg pw-seg-target" role="radiogroup">
+  ${seg('adjust', 'fa-sliders', t.evolveKind_adjust, t.evolveKindSub_adjust)}
+  ${seg('grow', 'fa-code-branch', t.evolveKind_grow, t.evolveKindSub_grow)}
+</div>`;
+}
+
+function growBody(dis) {
+    const t = ui();
+    const from = growFrom();
+    const active = hasActivePersona();
+    const seg = (v, label, sub, off) => `
+<label class="pw-seg-opt ${from === v ? 'on' : ''} ${off ? 'pw-off' : ''}"${sub ? ` title="${esc(sub)}"` : ''}>
+  <input type="radio" name="pw_growfrom" value="${v}" data-field="growFrom" ${from === v ? 'checked' : ''} ${off ? 'disabled' : ''} ${dis}>
+  <span class="pw-seg-text"><span>${esc(label)}</span>${sub ? `<small class="pw-seg-sub">${esc(sub)}</small>` : ''}</span>
+</label>`;
+    const size = growSize();
+    const sizeOpts = Object.keys(core.SIZES)
+        .map(k => `<option value="${k}" ${k === size ? 'selected' : ''}>${esc(fmt(t['size_' + k], { n: core.SIZES[k].tokens }))}</option>`)
+        .join('');
+
+    const g = state.grow;
+    let result = '';
+    if (g) {
+        const same = SECTION_KEYS.filter(k => !g.changed.includes(k)).map(k => t['sec_' + k]);
+        result = `
+<div class="pw-grown">
+  <label class="pw-field">
+    <span class="pw-field-label"><i class="fa-solid fa-tag"></i> ${esc(fmt(t.growTitleLabel, { name: g.seed.name }))}</span>
+    <input class="text_pole" data-field="growTitle" value="${esc(g.title)}" placeholder="${esc(t.growDefaultTitle)}" ${dis}>
+    <small class="pw-hint">${esc(t.growTitleHint)}</small>
+  </label>
+  ${g.summary ? `<div class="pw-why"><b>${esc(t.growWhat)}</b><pre>${esc(g.summary)}</pre></div>` : ''}
+  ${g.changed.map(k => `
+<div class="pw-diff">
+  <b>${esc(t['sec_' + k])}</b>
+  <div class="pw-diff-cols">
+    <div><small>${esc(t.growSeedCol)}</small><pre>${esc(String(g.seed.sections[k] || '').trim() || t.evolveEmpty)}</pre></div>
+    <div><small>${esc(t.growGrownCol)}</small><pre>${esc(g.sections[k])}</pre></div>
+  </div>
+</div>`).join('')}
+  ${same.length ? `<small class="pw-hint">${esc(fmt(t.growSame, { layers: same.join(', ') }))}</small>` : ''}
+  <div class="pw-row">
+    <button class="menu_button pw-primary" data-act="growOpen" ${dis}><i class="fa-solid fa-user-plus"></i> ${esc(t.growOpen)}</button>
+    <button class="menu_button" data-act="growDiscard" ${dis}><i class="fa-solid fa-xmark"></i> ${esc(t.growDiscard)}</button>
+  </div>
+  <small class="pw-hint">${esc(t.growOpenHint)}</small>
+</div>`;
+    }
+
+    return `
+<p class="pw-hint">${esc(t.growIntro)}</p>
+<div class="pw-field">
+  <span class="pw-field-label">${esc(t.growFromLabel)}</span>
+  <div class="pw-seg pw-seg-target" role="radiogroup">
+    ${seg('active', t.growFromActive, active ? name1 : '', !active)}
+    ${seg('draft', t.growFromDraft, hasSections() ? personaName() : t.evolveEmpty, !hasSections())}
+  </div>
+</div>
+<label class="pw-field">
+  <span class="pw-field-label">${esc(t.growFocusLabel)}</span>
+  <textarea class="text_pole" rows="3" data-field="growFocus" placeholder="${esc(t.growFocusHint)}">${esc(state.growFocus)}</textarea>
+</label>
+<div class="pw-row">
+  <label class="pw-inline">${esc(t.growSizeLabel)} <select class="text_pole" data-field="growSize" ${dis}>${sizeOpts}</select></label>
+  ${countField(dis)}
+</div>
+<button class="menu_button pw-primary" data-act="growRun" ${dis}><i class="fa-solid fa-code-branch"></i> ${esc(g ? t.growAgain : t.growRun)}</button>
+${result}`;
+}
+
 function evolveBody(dis) {
     const t = ui();
+    if (state.evolveKind === 'grow') return `${evolveKindSwitch(dis)}${growBody(dis)}`;
     const ev = state.evolve;
     let result = '';
     if (ev) {
@@ -1105,6 +1339,7 @@ function evolveBody(dis) {
         if (ev.summary) result = `<div class="pw-why"><b>${esc(t.evolveWhy)}</b><pre>${esc(ev.summary)}</pre></div>${result}`;
     }
     return `
+${evolveKindSwitch(dis)}
 <p class="pw-hint">${esc(t.evolveIntro)}</p>
 <div class="pw-row">${countField(dis)}
   <button class="menu_button pw-primary" data-act="evolveRun" ${dis}><i class="fa-solid fa-seedling"></i> ${esc(t.evolveRun)}</button>
@@ -1338,13 +1573,14 @@ async function checkForNewVersion(force = false) {
 }
 
 function stashDraft() {
-    const hasWork = state.notes.trim() || state.premise.trim() || state.name.trim() || hasSections() || state.lore.length || state.ideas.length;
+    const hasWork = state.notes.trim() || state.premise.trim() || state.name.trim() || hasSections() || state.lore.length || state.ideas.length || state.growFocus.trim();
     if (!hasWork) return;
     try {
         sessionStorage.setItem(DRAFT_KEY, JSON.stringify({
             mode: state.mode, target: state.target, name: state.name, notes: state.notes,
             premise: state.premise, gender: state.gender, pronouns: state.pronouns, names: state.names, nameInfo: state.nameInfo,
             sections: state.sections, loreOn: state.loreOn, lore: state.lore, charSel: state.charSel, ideas: state.ideas, open: Boolean(document.getElementById('pw_overlay')),
+            evolveKind: state.evolveKind, growFocus: state.growFocus, branch: state.branch,
         }));
     } catch { /* storage blocked: the draft is lost, the reload still works */ }
 }
@@ -1370,6 +1606,9 @@ function restoreDraft() {
     state.lore = Array.isArray(draft.lore) ? draft.lore : [];
     state.charSel = typeof draft.charSel === 'string' ? draft.charSel : null;
     state.ideas = Array.isArray(draft.ideas) ? draft.ideas : [];
+    state.evolveKind = draft.evolveKind === 'grow' ? 'grow' : 'adjust';
+    state.growFocus = String(draft.growFocus ?? '');
+    state.branch = draft.branch && typeof draft.branch === 'object' ? draft.branch : null;
     return draft.open ? 'open' : true;
 }
 
@@ -1421,6 +1660,10 @@ function onClick(event) {
         case 'mineRun': mine(); return;
         case 'evolveRun': evolve(); return;
         case 'evolveApply': applyEvolve(); render(); return;
+        case 'growRun': grow(); return;
+        case 'growOpen': openGrown(); render(); return;
+        case 'growDiscard': state.grow = null; render(); return;
+        case 'branchClear': state.branch = null; render(); return;
         case 'undo': undo(); render(); return;
         case 'errClose': state.lastError = ''; render(); return;
         case 'copy': copyText(); return;
@@ -1446,6 +1689,9 @@ function onInput(event) {
         state.nameInfo[field === 'nameMeaning' ? 'meaning' : 'gimmick'] = el.value;
     }
     else if (field === 'pronouns') state.pronouns = el.value;
+    else if (field === 'growFocus') { state.growFocus = el.value; return; }
+    else if (field === 'growTitle') { if (state.grow) state.grow.title = el.value; return; }
+    else if (field === 'branchTitle') { if (state.branch) state.branch.title = el.value; return; }
     else if (field === 'msgCount') state.msgCount = Math.max(5, Math.min(200, Number(el.value) || DEFAULTS.messages));
     else if (field.startsWith('sec:')) state.sections[field.slice(4)] = el.value;
     else if (field.startsWith('lore:')) {
@@ -1481,6 +1727,9 @@ function onChange(event) {
     else if (field === 'source') { settings().source = el.value; saveSettingsDebounced(); syncSettingsApi(); return; }
     else if (field === 'size') { settings().size = core.sizeKey(el.value); saveSettingsDebounced(); syncSettingsApi(); }
     else if (field === 'loreOn') state.loreOn = el.checked;
+    else if (field === 'evolveKind') state.evolveKind = el.value === 'grow' ? 'grow' : 'adjust';
+    else if (field === 'growFrom') state.growFrom = el.value === 'draft' ? 'draft' : 'active';
+    else if (field === 'growSize') state.growSize = core.sizeKey(el.value);
     else if (field.startsWith('accept:')) { if (state.evolve) state.evolve.accept[field.slice(7)] = el.checked; return; }
     else if (field === 'msgCount') { state.msgCount = Math.max(5, Math.min(200, Number(el.value) || DEFAULTS.messages)); render(); return; }
     else return;

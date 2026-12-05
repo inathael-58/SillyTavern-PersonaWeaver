@@ -933,6 +933,18 @@
     opacity: 0.8;
 }
 
+/* grow: the grown sheet waiting to be opened, and the branch notice in the name block */
+#pw_overlay .pw-grown {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+}
+
+#pw_overlay .pw-branch .pw-mini {
+    align-self: flex-start;
+}
+
 #pw_overlay .pw-role pre {
     max-height: 220px;
     overflow: auto;

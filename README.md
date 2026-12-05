@@ -36,7 +36,7 @@ The persona is in the prompt on every turn, so Weaver writes to a budget:
 | Standard | ~440 tokens | 3 | 4 | 3 | 4 |
 | Rich | ~700 tokens | 4 | 5 | 4 | 5 |
 
-The model is told the budget and per-block word limits, asked never to repeat a fact across blocks, and the line counts are cut to size on its output too. The token count at the bottom shows `used / budget`; when it is over, **Condense** (the compress button) rewrites the filled layers down to the budget in one request, keeping the facts. Evolve may replace what is no longer true but must not grow a layer.
+The model is told the budget and per-block word limits, asked never to repeat a fact across blocks, and the line counts are cut to size on its output too. The token count at the bottom shows `used / budget`; when it is over, **Condense** (the compress button) rewrites the filled layers down to the budget in one request, keeping the facts. Evolve (Adjust) may replace what is no longer true but must not grow a layer; Evolve (Grow a new stage) writes to a larger size on purpose.
 
 ## What it does
 
@@ -68,7 +68,10 @@ Every layer has its own rewrite button. Text you already wrote in a layer is tre
 
 **Mine from chat.** Reads your own messages in the current chat, measures how you actually write (median length, question and ellipsis habits, quoted speech, `*action*` markup), then builds Voice, Samples and Rules from your real lines. Impersonate then sounds like you.
 
-**Evolve.** After an arc, reads the recent story and proposes the smallest changes the persona needs. You see before and after for each changed layer and accept or skip each one.
+**Evolve** has two kinds:
+
+- **Adjust.** After an arc, reads the recent story and proposes the smallest changes the persona needs. You see before and after for each changed layer and accept or skip each one.
+- **Grow a new stage.** For a persona you kept light on purpose, to stay free while the story found its shape. Once it has a direction, Grow writes the *next stage of the same person*: more detail where the story took them, the rest left as open as before. Grow from the active persona (as saved, even plain text) or the sheet in the editor. Say what has grown (*her bond with the swordmaster*, *the curse she now knows she carries*) or leave it empty and the AI finds the thread in the story. The new sheet is written one size up by default (Lean → Standard → Rich; you can pick), quotes the player's own lines where they fit, and comes with a short **stage title** and a note on what grew and which moment caused it. You see before and after per layer, then *Open as a new persona*: it lands in the Weave tab with the **same name**, for you to read, edit and create. Nothing is saved until you press *Create persona*, and the original persona is never touched. The new persona gets the stage title as its persona title (that is how the two tell apart in the persona list) and a copy of the original's avatar. Without new lore entries it keeps the original's lorebook; with them, it gets its own book `PW - <name> (<stage>)`, starting from a copy of the original's entries.
 
 **Lorebook split.** Moves backstory episodes and secrets out of the always-on persona into keyword-triggered entries, saves them as a lorebook named `PW - <persona name>` and attaches it to the persona. Saving again updates entries with the same title instead of duplicating them.
 
