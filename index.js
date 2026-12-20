@@ -34,7 +34,7 @@ import { STRINGS, fmt, resolveUiLang } from './i18n.js';
 import * as prompts from './prompts.js';
 
 const MODULE = 'persona_weaver';
-const VERSION = '0.9.0'; // keep in sync with manifest.json
+const VERSION = '0.10.0'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 /** Every file of the extension, so a hard refresh can replace all of them in the browser cache. */
 const FILES = ['index.js', 'api.js', 'core.js', 'prompts.js', 'i18n.js', 'diagnostics.js', 'theme-palette.js', 'style.css', 'manifest.json'];
@@ -74,7 +74,9 @@ const DEFAULTS = Object.freeze({
 });
 /** Warn when the persona is this much over its size budget. */
 const BUDGET_SLACK = 1.15;
-const CHAR_CARD_CHARS = 1200;
+const CHAR_CARD_CHARS_CADENCE = 1000;
+const CHAR_CARD_CHARS_FALLBACK = 2200;
+const CONSTANT_LORE_CHARS = 2000;
 const GREETING_CHARS = 1500;
 
 function settings() {
@@ -106,6 +108,7 @@ const state = {
     history: [],
     lastRaw: '',
     charSel: null, // '' = no character, '@current' = this chat's character, else a character avatar
+    useCadence: true, // true: reuse Cadence Pre-Flight world context and skip raw Constant Lore
     ideas: [],
     premise: '', // the chosen idea(s): the foundation every prompt builds on
     gender: '', // '' | 'female' | 'male' | 'nonbinary'
@@ -191,20 +194,95 @@ const roleCache = new Map();
 function cardRole(c) {
     if (!c) return '';
     const key = `${c.avatar}|${String(c.description ?? '').length}|${String(c.scenario ?? '').length}`;
-    if (!roleCache.has(key)) roleCache.set(key, core.extractUserRole(c));
+    if (!roleCache.has(key)) {
+        roleCache.set(key, core.extractUserRole({
+            description: core.stripBotCodeNoise(c.description),
+            personality: core.stripBotCodeNoise(c.personality),
+            scenario: core.stripBotCodeNoise(c.scenario),
+        }));
+    }
     return roleCache.get(key);
+}
+
+/** Reads spoiler-free world context from Cadence (v0.5.6+ or legacy 4-field grounding) if installed. */
+function cadenceContextFor(c) {
+    if (!c) return null;
+    try {
+        const fn = globalThis.Cadence?.getWorldContext;
+        if (typeof fn !== 'function') return null;
+        return core.sanitizeCadenceContext(fn(c.avatar));
+    } catch {
+        return null;
+    }
+}
+
+/** Fallback Constant Lore reader (cached per bot) used when Cadence Pre-Flight is unavailable or toggled off. */
+const constantLoreCache = new Map();
+async function constantLoreFor(c) {
+    if (!c) return '';
+    const book = c?.data?.extensions?.world || '';
+    const embedded = c?.data?.character_book?.entries;
+    const key = `${c.avatar || ''}|${book}|${Array.isArray(embedded) ? embedded.length : Object.keys(embedded || {}).length}`;
+    if (constantLoreCache.has(key)) return constantLoreCache.get(key);
+    let lore = '';
+    try {
+        const chunks = [];
+        if (book && (!Array.isArray(world_names) || world_names.includes(book))) {
+            const data = await loadWorldInfo(book);
+            const fromBook = core.extractConstantLore(data?.entries, CONSTANT_LORE_CHARS);
+            if (fromBook) chunks.push(fromBook);
+        }
+        const remaining = CONSTANT_LORE_CHARS - chunks.join('\n\n').length;
+        if (remaining > 120 && embedded) {
+            const fromCard = core.extractConstantLore(embedded, remaining);
+            if (fromCard && !chunks.includes(fromCard)) chunks.push(fromCard);
+        }
+        lore = chunks.join('\n\n').slice(0, CONSTANT_LORE_CHARS).trim();
+    } catch {
+        lore = '';
+    }
+    constantLoreCache.set(key, lore);
+    return lore;
+}
+
+function buildCharCardSnapshot(c, { maxCardChars = CHAR_CARD_CHARS_FALLBACK, constantLore = '' } = {}) {
+    if (!c) return undefined;
+    const role = cardRole(c);
+    const parts = [
+        core.stripBotCodeNoise(c.personality),
+        role ? '' : core.stripBotCodeNoise(c.scenario),
+        core.stripBotCodeNoise(c.description),
+    ].filter(Boolean);
+    const text = parts.join('\n\n').slice(0, maxCardChars).trim();
+    const greeting = core.stripBotCodeNoise(greetingFor(c)).slice(0, GREETING_CHARS).trim();
+    if (!text && !greeting && !role && !constantLore) return undefined;
+    return { name: c.name, text, greeting, role, roleLocked: !state.breakRole, constantLore };
 }
 
 function currentCharCard() {
     const c = targetChar();
     if (!c) return undefined;
-    const role = cardRole(c);
-    // With a role found, the scenario is already part of it; the rest is world flavour.
-    const text = [c.personality, role ? '' : c.scenario, c.description]
-        .map(v => String(v ?? '').trim()).filter(Boolean).join('\n\n').slice(0, role ? CHAR_CARD_CHARS - 400 : CHAR_CARD_CHARS);
-    const greeting = String(greetingFor(c) ?? '').trim().slice(0, GREETING_CHARS);
-    if (!text && !greeting && !role) return undefined;
-    return { name: c.name, text, greeting, role, roleLocked: !state.breakRole };
+    const cad = state.useCadence !== false ? cadenceContextFor(c) : null;
+    const maxCardChars = cad?.hasPreflight ? CHAR_CARD_CHARS_CADENCE : CHAR_CARD_CHARS_FALLBACK;
+    return buildCharCardSnapshot(c, { maxCardChars });
+}
+
+/**
+ * Token-saving context resolver for AI calls:
+ * - When Cadence Pre-Flight is available and enabled: send cadenceCtx + 1000-char card + role + greeting, skip raw Constant Lore.
+ * - Otherwise: send 2200-char card + role + greeting + 2000-char Constant Lore.
+ */
+async function resolveCharContext({ includeGreeting = true } = {}) {
+    const c = targetChar();
+    if (!c) return { charCard: undefined, cadenceCtx: null };
+    const rawCad = cadenceContextFor(c);
+    const useCad = Boolean(rawCad?.hasPreflight && state.useCadence !== false);
+    const cadenceCtx = useCad ? rawCad : null;
+    const constantLore = useCad ? '' : await constantLoreFor(c);
+    const maxCardChars = useCad ? CHAR_CARD_CHARS_CADENCE : CHAR_CARD_CHARS_FALLBACK;
+    const card = buildCharCardSnapshot(c, { maxCardChars, constantLore });
+    const charCard = card && !includeGreeting ? { ...card, greeting: '' } : card;
+    return { charCard, cadenceCtx };
 }
 
 /** True when the chat has none of the player's own messages yet (a fresh start). */
@@ -392,7 +470,7 @@ function loadActive() {
 async function weave(keys) {
     await run(async () => {
         const t = ui();
-        const charCard = currentCharCard();
+        const { charCard, cadenceCtx } = await resolveCharContext();
         if (!state.notes.trim() && !state.premise.trim() && !hasSections() && !charCard) throw new Error(t.needNotes);
         const size = sizeNow();
         const withNames = wantsNamesWithWeave(keys);
@@ -407,6 +485,7 @@ async function weave(keys) {
             notes: state.notes,
             sections: state.sections,
             charCard,
+            cadenceCtx,
             ...identity(),
             withNames,
             worldNames,
@@ -467,7 +546,7 @@ async function suggestNames(more = false) {
     await run(async () => {
         const t = ui();
         const c = targetChar();
-        const charCard = currentCharCard();
+        const { charCard, cadenceCtx } = await resolveCharContext();
         const allWorldNames = nameSource() === 'new' ? '' : await worldNamesFor(c);
         const nameScript = nameScriptFor(charCard, allWorldNames);
         const worldNames = core.worldNamesInScript(allWorldNames, nameScript);
@@ -476,6 +555,7 @@ async function suggestNames(more = false) {
             notes: state.notes,
             sections: state.sections,
             charCard,
+            cadenceCtx,
             ...identity(),
             worldNames,
             source: nameSource(),
@@ -505,8 +585,9 @@ async function explainName() {
         const t = ui();
         const name = currentPersonaName();
         if (!name) throw new Error(t.needName);
+        const { charCard, cadenceCtx } = await resolveCharContext();
         const p = prompts.buildNameMeaningPrompt({
-            lang: concreteLang(), name, notes: state.notes, sections: state.sections, charCard: currentCharCard(),
+            lang: concreteLang(), name, notes: state.notes, sections: state.sections, charCard, cadenceCtx,
             premise: state.premise, gender: state.gender, pronouns: state.pronouns,
         });
         const raw = await callModel(p, settings().otherTokens, fmt(t.task_nameMeaning, { name }));
@@ -542,10 +623,10 @@ async function applyNameGimmick() {
 async function suggestIdeas(more = false) {
     await run(async () => {
         const t = ui();
-        const card = currentCharCard();
+        const { charCard: card, cadenceCtx } = await resolveCharContext();
         if (!card) throw new Error(t.ideasNeedChar);
         const avoid = more ? state.ideas.map(i => i.title) : [];
-        const p = prompts.buildIdeasPrompt({ lang: concreteLang(), notes: state.notes, charCard: card, mix: ideaMix(), avoid, gender: state.gender, pronouns: state.pronouns });
+        const p = prompts.buildIdeasPrompt({ lang: concreteLang(), notes: state.notes, charCard: card, cadenceCtx, mix: ideaMix(), avoid, gender: state.gender, pronouns: state.pronouns });
         const task = fmt(more ? t.task_ideasMore : t.task_ideas, { name: card.name, n: p.count, kind: t['ideaMix_' + ideaMix()] });
         const raw = await callModel(p, settings().weaveTokens, task);
         const batch = core.parseIdeas(raw).map(i => ({ kind: i.kind, title: tidy(i.title), text: tidy(i.text), used: false }));
@@ -588,13 +669,15 @@ async function generateLore() {
     await run(async () => {
         const t = ui();
         if (!state.notes.trim() && !state.premise.trim() && !hasSections()) throw new Error(t.needNotes);
+        const { charCard, cadenceCtx } = await resolveCharContext();
         const p = prompts.buildLorePrompt({
             lang: concreteLang(),
             size: sizeNow(),
             name: personaName(),
             notes: state.notes,
             sections: state.sections,
-            charCard: currentCharCard(),
+            charCard,
+            cadenceCtx,
             ...identity(),
         });
         const raw = await callModel(p, settings().otherTokens, t.task_lore);
@@ -733,7 +816,7 @@ async function grow() {
         if (!transcript && !state.growFocus.trim()) throw new Error(t.growNeedStory);
 
         const size = growSize();
-        const card = currentCharCard();
+        const { charCard: card, cadenceCtx } = await resolveCharContext({ includeGreeting: false });
         const p = prompts.buildGrowPrompt({
             lang: concreteLang(),
             size,
@@ -742,7 +825,8 @@ async function grow() {
             transcript,
             focus: state.growFocus,
             // Mid-story, the opening scene is old news; the card still sets the world and the role.
-            charCard: card ? { ...card, greeting: '' } : undefined,
+            charCard: card,
+            cadenceCtx,
             premise: state.premise,
             gender: state.gender,
             pronouns: state.pronouns,
@@ -1059,6 +1143,47 @@ function roleNotice(dis) {
 </div>`;
 }
 
+/** Compact Cadence Pre-Flight bridge notice rendered under charPicker in Step 1. */
+function cadenceNotice(dis) {
+    const c = targetChar();
+    if (!c || typeof globalThis.Cadence?.getWorldContext !== 'function') return '';
+    const t = ui();
+    const cad = cadenceContextFor(c);
+    if (!cad?.hasPreflight) {
+        const canScan = typeof globalThis.Cadence?.openPreflight === 'function';
+        return `
+<div class="pw-cadence pw-cadence-unscanned">
+  <div class="pw-cadence-head"><i class="fa-solid fa-compass"></i> <b>${esc(t.cadenceNotScanned)}</b></div>
+  <small class="pw-hint">${esc(t.cadenceNotScannedHint)}</small>
+  ${canScan ? `<button class="menu_button pw-mini" data-act="openCadencePreflight" ${dis}><i class="fa-solid fa-magnifying-glass-chart"></i> ${esc(t.cadenceScanBtn)}</button>` : ''}
+</div>`;
+    }
+
+    const active = state.useCadence !== false;
+    const g = cad.grounding;
+    const wf = cad.worldFabric;
+    const previewLines = [
+        `Card: ${cad.cardKind === 'world' ? t.cadenceKindWorld : t.cadenceKindChar}`,
+        g.theme_tone && `Theme & Tone: ${g.theme_tone}`,
+        g.period_era && `Period / Era: ${g.period_era}`,
+        g.setting && `Setting: ${g.setting}`,
+        g.logic_boundaries && `Logic & Boundaries: ${g.logic_boundaries}`,
+        wf.social_strata && `Social Strata: ${wf.social_strata}`,
+        wf.culture_naming && `Culture & Naming: ${wf.culture_naming}`,
+        wf.protagonist_hooks && `Protagonist Hooks: ${wf.protagonist_hooks}`,
+        cad.toggles?.writingStyle && cad.toggles.writingStyle !== 'card' && `Style: ${cad.toggles.writingStyle}`,
+        cad.tags.length && `Tags: ${cad.tags.join(', ')}`,
+        cad.oppositionSurface && `Visible Tension: ${cad.oppositionSurface}`,
+    ].filter(Boolean).join('\n');
+
+    return `
+<div class="pw-cadence ${active ? '' : 'pw-cadence-off'}">
+  <div class="pw-cadence-head"><i class="fa-solid fa-${active ? 'link' : 'link-slash'}"></i> <b>${esc(active ? t.cadenceLinked : t.cadenceOff)}</b></div>
+  <details><summary>${esc(t.cadencePreview)}</summary><pre>${esc(previewLines)}</pre></details>
+  <label class="pw-check pw-small"><input type="checkbox" data-field="useCadence" ${active ? 'checked' : ''} ${dis}> ${esc(t.cadenceUse)}</label>
+</div>`;
+}
+
 function targetSwitch(dis) {
     const t = ui();
     const active = hasActivePersona();
@@ -1180,6 +1305,7 @@ function weaveBody(dis) {
     const basics = `
 ${targetSwitch(dis)}
 ${charPicker(dis)}
+${cadenceNotice(dis)}
 ${roleNotice(dis)}
 ${genderRow(dis)}
 <label class="pw-inline pw-small">${esc(t.langLabel)}
@@ -1664,6 +1790,7 @@ function onClick(event) {
         case 'growOpen': openGrown(); render(); return;
         case 'growDiscard': state.grow = null; render(); return;
         case 'branchClear': state.branch = null; render(); return;
+        case 'openCadencePreflight': globalThis.Cadence?.openPreflight?.(); return;
         case 'undo': undo(); render(); return;
         case 'errClose': state.lastError = ''; render(); return;
         case 'copy': copyText(); return;
@@ -1712,6 +1839,7 @@ function onChange(event) {
         state.target = el.value;
         if (state.target === 'active' && !state.notes.trim() && !hasSections()) loadActive();
     } else if (field === 'selectAfter') state.selectAfter = el.checked;
+    else if (field === 'useCadence') state.useCadence = el.checked;
     else if (field === 'breakRole') { state.breakRole = el.checked; state.ideas = state.ideas.filter(i => i.used); }
     else if (field === 'gender') state.gender = ['female', 'male', 'nonbinary'].includes(el.value) ? el.value : '';
     else if (field === 'nameSource') { settings().nameSource = core.NAME_SOURCES.includes(el.value) ? el.value : 'mix'; saveSettingsDebounced(); return; }
@@ -1922,6 +2050,9 @@ jQuery(() => {
     }
     setTimeout(() => checkForNewVersion(), 3000);
     eventSource.on(event_types.CHAT_CHANGED, () => checkForNewVersion());
+    eventSource.on('cadence:preflight_saved', () => {
+        if (document.getElementById('pw_overlay')) render();
+    });
     globalThis.PersonaWeaver = { open: openWeaver, version: VERSION, remote: () => remoteVersion, isStale };
     console.log(`[Persona Weaver] v${VERSION} ready`);
 });

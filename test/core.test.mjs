@@ -638,3 +638,161 @@ test('grow prompt: seed kept sparse on purpose, focus gets the detail, full shee
     const found = buildGrowPrompt({ lang: 'en', size: 'standard', name: 'Mira', sections: { core: 'c' }, transcript: 'x', focus: '' });
     assert.ok(found.prompt.includes('not named by the author'));
 });
+
+test('v0.10.0 stripBotCodeNoise removes style/script/svg/iframe/base64/fenced code and residual HTML', async () => {
+    const { stripBotCodeNoise } = await import('../core.js');
+    const messy = [
+        '<style>.card { color: red; }</style>',
+        '<script>alert(1)</script>',
+        '<svg viewBox="0 0 10 10"><path d="M0 0"/></svg>',
+        '<iframe src="https://example.com"></iframe>',
+        'Avatar: data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA',
+        '```html\n<div class="banner">noise</div>\n```',
+        '<div class="wrap"><b>Kingdom of Valen</b> — port city</div>',
+    ].join('\n');
+    const clean = stripBotCodeNoise(messy);
+    assert.ok(clean.includes('Kingdom of Valen'));
+    assert.ok(!clean.includes('color: red'));
+    assert.ok(!clean.includes('alert(1)'));
+    assert.ok(!clean.includes('<svg'));
+    assert.ok(!clean.includes('<iframe'));
+    assert.ok(!clean.includes('base64'));
+    assert.ok(!clean.includes('banner'));
+    assert.ok(!clean.includes('<div'));
+});
+
+test('v0.10.0 extractConstantLore reads ST World Info and embedded character_book, filters secrets, respects maxChars', async () => {
+    const { extractConstantLore } = await import('../core.js');
+    const stWorld = {
+        0: { comment: 'Capital City', constant: true, disable: false, content: '<style>a{}</style>Port of Iron and Salt.' },
+        1: { comment: 'Keyword Only', constant: false, disable: false, content: 'Should not appear.' },
+        2: { comment: 'Disabled Entry', constant: true, disable: true, content: 'Disabled.' },
+        3: { comment: 'GM-Only Secret Plot', constant: true, disable: false, content: 'The Duke is a lich.' },
+        4: { comment: 'System Rules', constant: true, disable: false, content: 'Roll 1d20.' },
+    };
+    const out1 = extractConstantLore(stWorld, 2200);
+    assert.ok(out1.includes('[Capital City]\nPort of Iron and Salt.'));
+    assert.ok(!out1.includes('Should not appear'));
+    assert.ok(!out1.includes('Disabled'));
+    assert.ok(!out1.includes('lich'));
+    assert.ok(!out1.includes('Roll 1d20'));
+
+    const embedded = [
+        { name: 'Guilds', constant: true, enabled: true, content: '<b>Salt Guild</b> controls river tolls.' },
+        { name: 'Spoiler Twist', constant: true, enabled: true, content: 'Hidden betrayer.' },
+        { name: 'Off Entry', constant: true, enabled: false, content: 'Inactive.' },
+        { name: 'Long History', constant: true, enabled: true, content: 'A'.repeat(300) },
+    ];
+    const out2 = extractConstantLore(embedded, 140);
+    assert.ok(out2.includes('[Guilds]\nSalt Guild controls river tolls.'));
+    assert.ok(!out2.includes('Hidden betrayer'));
+    assert.ok(!out2.includes('Inactive'));
+    assert.ok(out2.length <= 140);
+});
+
+test('v0.10.0 sanitizeCadenceContext supports v0.5.6 payload, legacy 4-field grounding, and strips secret fields', async () => {
+    const { sanitizeCadenceContext } = await import('../core.js');
+    assert.equal(sanitizeCadenceContext(null), null);
+
+    const full = sanitizeCadenceContext({
+        schemaVersion: 1,
+        hasPreflight: true,
+        cardKind: 'world',
+        grounding: {
+            theme_tone: 'Court intrigue',
+            period_era: 'Late Song dynasty',
+            setting: 'Imperial river port',
+            logic_boundaries: 'Low martial qi, no resurrection',
+        },
+        worldFabric: {
+            card_kind: 'world',
+            social_strata: 'Nine Clans, Salt Guild, Censorate',
+            culture_naming: 'Surname-first Chinese names',
+            protagonist_hooks: '{{user}} as a junior auditor',
+        },
+        toggles: { writingStyle: 'wuxia', resistance: 'prove', pov: 'third', hudTheme: 'oriental' },
+        tags: ['Politics', 'Story'],
+        oppositionSurface: 'Salt Guild tariff dispute',
+        ouroboros_seed_en: 'SECRET MASTERMIND',
+    });
+    assert.equal(full.hasPreflight, true);
+    assert.equal(full.cardKind, 'world');
+    assert.equal(full.worldFabric.social_strata, 'Nine Clans, Salt Guild, Censorate');
+    assert.equal('ouroboros_seed_en' in full, false);
+    assert.equal(JSON.stringify(full).includes('SECRET MASTERMIND'), false);
+
+    // Legacy 4-field grounding (Cadence < 0.5.6)
+    const legacy = sanitizeCadenceContext({
+        grounding: { theme_tone: 'Victorian mystery', period_era: '1890s London', setting: '', logic_boundaries: '' },
+    });
+    assert.equal(legacy.hasPreflight, true);
+    assert.equal(legacy.cardKind, 'character');
+    assert.equal(legacy.grounding.period_era, '1890s London');
+});
+
+test('v0.10.0 cadenceWorldBlock, world-card ASYMMETRY, world-legal WILD ideas, and zero raw macro leaks', async () => {
+    const { sanitizeCadenceContext } = await import('../core.js');
+    const { cadenceWorldBlock, charBlock, buildGrowPrompt } = await import('../prompts.js');
+
+    const cad = sanitizeCadenceContext({
+        hasPreflight: true,
+        cardKind: 'world',
+        grounding: {
+            theme_tone: 'Court intrigue',
+            period_era: '1890s Victorian London',
+            setting: 'Fog-bound docks and Parliament',
+            logic_boundaries: 'Strictly realistic historical, no magic or supernatural',
+        },
+        worldFabric: {
+            card_kind: 'world',
+            social_strata: 'Peers, dockworkers, Scotland Yard',
+            culture_naming: 'Victorian English surnames and titles',
+            protagonist_hooks: '{{user}} as a junior clerk or disgraced heir',
+        },
+        toggles: { writingStyle: 'court' },
+        tags: ['Politics', 'Mystery'],
+        oppositionSurface: 'Port tariff inquiry targeting {{user}}',
+    });
+
+    const wb = cadenceWorldBlock(cad);
+    assert.ok(wb.includes('WORLD SETTING & RULES'));
+    assert.ok(wb.includes('Social Strata: Peers, dockworkers, Scotland Yard'));
+    assert.ok(wb.includes('Narrative Style: court'));
+    assert.ok(wb.includes('[[user]]'));
+    assert.ok(!/\{\{\s*(user|char)\s*\}\}/i.test(wb), 'cadenceWorldBlock must not leak raw macros');
+
+    const worldCard = { name: 'London 1890', text: 'Narrator for {{user}} in London.', greeting: 'Rain falls on {{user}}.', constantLore: 'Raw lore should be skipped when Cadence is active.' };
+    const cbWithCad = charBlock(worldCard, '', cad);
+    assert.ok(cbWithCad.includes('STORY WORLD / NARRATOR CARD'));
+    assert.ok(!cbWithCad.includes('WORLD LORE (constant setting context'), 'skip raw Constant Lore when Cadence Pre-Flight is active');
+
+    const cbFallback = charBlock(worldCard, '', null);
+    assert.ok(cbFallback.includes('WORLD LORE (constant setting context'));
+
+    const specsWorld = blockSpecs('standard', { worldCard: true, writingStyle: 'court' });
+    assert.ok(specsWorld.asymmetry.includes('society, factions, or peers'));
+    assert.ok(specsWorld.voice.includes('court'));
+
+    const ideas = buildIdeasPrompt({ lang: 'en', charCard: worldCard, mix: 'wild', cadenceCtx: cad });
+    assert.ok(ideas.prompt.includes('WORLD-LEGAL'));
+    assert.ok(!ideas.prompt.includes('not human, not alone, not from this time'));
+    assert.ok(!/\{\{\s*(user|char)\s*\}\}/i.test(ideas.prompt));
+
+    const weave = buildWeavePrompt({ lang: 'en', size: 'standard', name: 'Clara', notes: 'notes for {{user}}', sections: {}, charCard: worldCard, cadenceCtx: cad, withNames: true });
+    assert.ok(weave.prompt.includes('WORLD SETTING & RULES'));
+    assert.ok(weave.prompt.includes('Victorian English surnames and titles'));
+    assert.ok(!/\{\{\s*(user|char)\s*\}\}/i.test(weave.prompt));
+
+    const names = buildNamesPrompt({ lang: 'en', notes: '', sections: {}, charCard: worldCard, cadenceCtx: cad });
+    assert.ok(names.prompt.includes('Victorian English surnames and titles'));
+    assert.ok(!/\{\{\s*(user|char)\s*\}\}/i.test(names.prompt));
+
+    const lore = buildLorePrompt({ lang: 'en', size: 'standard', name: 'Clara', notes: 'n', sections: { core: 'c' }, charCard: worldCard, cadenceCtx: cad });
+    assert.ok(lore.prompt.includes('WORLD SETTING & RULES'));
+    assert.ok(!/\{\{\s*(user|char)\s*\}\}/i.test(lore.prompt));
+
+    const grow = buildGrowPrompt({ lang: 'en', size: 'rich', name: 'Clara', sections: { core: 'c' }, transcript: 'Clara: hi', focus: 'guild', charCard: worldCard, cadenceCtx: cad });
+    assert.ok(grow.prompt.includes('WORLD SETTING & RULES'));
+    assert.ok(!/\{\{\s*(user|char)\s*\}\}/i.test(grow.prompt));
+});
+

@@ -33,9 +33,9 @@ const THAI_RANGE = '\\u0E00-\\u0E7F';
 // ---------------------------------------------------------------------------
 
 export const SIZES = {
-    lean: { tokens: 280, lookWords: 30, coreWords: 40, voiceWords: 25, lineWords: 14, lines: { tension: 2, samples: 3, asymmetry: 2, rules: 3 } },
-    standard: { tokens: 440, lookWords: 45, coreWords: 60, voiceWords: 40, lineWords: 18, lines: { tension: 3, samples: 4, asymmetry: 3, rules: 4 } },
-    rich: { tokens: 700, lookWords: 60, coreWords: 90, voiceWords: 60, lineWords: 22, lines: { tension: 4, samples: 5, asymmetry: 4, rules: 5 } },
+    lean: { tokens: 320, lookWords: 38, coreWords: 55, voiceWords: 30, lineWords: 16, lines: { tension: 2, samples: 3, asymmetry: 2, rules: 3 } },
+    standard: { tokens: 480, lookWords: 52, coreWords: 75, voiceWords: 45, lineWords: 20, lines: { tension: 3, samples: 4, asymmetry: 3, rules: 4 } },
+    rich: { tokens: 760, lookWords: 70, coreWords: 105, voiceWords: 65, lineWords: 24, lines: { tension: 4, samples: 5, asymmetry: 4, rules: 5 } },
 };
 
 export function sizeKey(size) {
@@ -372,6 +372,8 @@ export function mergeNames(existing, batch) {
     return out.slice(-MAX_NAMES);
 }
 
+const LORE_SKIP_TITLE_RE = /\b(secret|gm[- ]?only|spoiler|always on|forms of address|rules?|system|mechanics?|instructions?)\b/i;
+
 /**
  * A short list of the names a lorebook knows (entry titles and first keys), for flavour:
  * houses, clans, places, naming patterns. Entry contents are not sent.
@@ -393,7 +395,7 @@ export function worldNameList(entries, maxChars = 900) {
     for (const e of list) {
         if (!e || e.disable || e.enabled === false) continue;
         // GM-only and rule entries are not names; their titles may even spoil a secret.
-        if (/\b(secret|gm[- ]?only|spoiler|always on|forms of address|rules?|system|mechanics?|instructions?)\b/i.test(String(e.comment || e.name || ''))) continue;
+        if (LORE_SKIP_TITLE_RE.test(String(e.comment || e.name || ''))) continue;
         // Bracketed parts of a title often hold a true identity or a note; leave them out.
         add(String(e.comment || e.name || '').replace(/^\s*(?:npc|place|item|world|lore)\s*[·:|-]\s*/i, '').replace(/\s*[([（【][^)\]）】]*[)\]）】]/g, ''));
         const keys = Array.isArray(e.key) ? e.key : Array.isArray(e.keys) ? e.keys : [];
@@ -406,6 +408,127 @@ export function worldNameList(entries, maxChars = 900) {
         out = next;
     }
     return out;
+}
+
+/**
+ * Strips decorative HTML, CSS, SVG, script/iframe blocks, base64 image blobs,
+ * and fenced html/css/js code blocks so bot card/lore budgets go to real story text.
+ */
+export function stripBotCodeNoise(raw) {
+    const src = String(raw ?? '');
+    if (!src) return '';
+    return src
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, ' ')
+        .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, ' ')
+        .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ')
+        .replace(/```(?:html|css|js|javascript)\b[\s\S]*?```/gi, ' ')
+        .replace(/<\/?[a-z][a-z0-9-]*(?:\s+[^>]*)?>/gi, ' ')
+        .replace(/\r\n/g, '\n')
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/\n[ \t]+/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+}
+
+/**
+ * Fallback world reader when Cadence Pre-Flight data is unavailable.
+ * Reads enabled constant entries from ST World Info objects or embedded character_book arrays,
+ * skips GM-only/spoiler/system/rules entries, strips HTML/CSS noise, and caps at maxChars.
+ */
+export function extractConstantLore(entries, maxChars = 2200) {
+    const list = Array.isArray(entries) ? entries : Object.values(entries ?? {});
+    const parts = [];
+    let used = 0;
+
+    for (let i = 0; i < list.length; i++) {
+        const e = list[i];
+        if (!e || e.disable === true || e.enabled === false || e.constant !== true) continue;
+        const title = String(e.comment || e.name || '').replace(/\s+/g, ' ').trim();
+        if (LORE_SKIP_TITLE_RE.test(title)) continue;
+        const clean = stripBotCodeNoise(e.content);
+        if (!clean) continue;
+        const header = title || `Entry ${i + 1}`;
+        const block = `[${header}]\n${clean}`;
+        const sep = parts.length ? '\n\n' : '';
+        if (used + sep.length + block.length > maxChars) {
+            const room = maxChars - used - sep.length;
+            if (room > header.length + 24) {
+                parts.push(block.slice(0, room).trimEnd());
+            }
+            break;
+        }
+        parts.push(block);
+        used += sep.length + block.length;
+    }
+
+    return parts.join('\n\n');
+}
+
+/**
+ * Normalizes the spoiler-safe object returned by globalThis.Cadence?.getWorldContext?.(botKey).
+ * Backward-compatible with 4-field grounding (Cadence < 0.5.6) and full grounding + worldFabric (0.5.6+).
+ * Defensively strips any secret/seed field if ever passed.
+ */
+export function sanitizeCadenceContext(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+
+    const g = raw.grounding && typeof raw.grounding === 'object' ? raw.grounding : {};
+    const grounding = {
+        theme_tone: String(g.theme_tone ?? '').trim(),
+        period_era: String(g.period_era ?? '').trim(),
+        setting: String(g.setting ?? '').trim(),
+        logic_boundaries: String(g.logic_boundaries ?? '').trim(),
+    };
+
+    const wf = (raw.worldFabric && typeof raw.worldFabric === 'object')
+        ? raw.worldFabric
+        : (raw.world_fabric && typeof raw.world_fabric === 'object' ? raw.world_fabric : {});
+    const cardKind = raw.cardKind === 'world' || wf.card_kind === 'world' ? 'world' : 'character';
+    const worldFabric = {
+        card_kind: cardKind,
+        social_strata: String(wf.social_strata ?? '').trim(),
+        culture_naming: String(wf.culture_naming ?? '').trim(),
+        protagonist_hooks: String(wf.protagonist_hooks ?? '').trim(),
+    };
+
+    const hasContent = Boolean(
+        grounding.theme_tone
+        || grounding.period_era
+        || grounding.setting
+        || grounding.logic_boundaries
+        || worldFabric.social_strata
+        || worldFabric.culture_naming
+        || worldFabric.protagonist_hooks,
+    );
+    const hasPreflight = raw.hasPreflight === undefined ? hasContent : (Boolean(raw.hasPreflight) && hasContent);
+
+    const t = raw.toggles && typeof raw.toggles === 'object' ? raw.toggles : {};
+    const toggles = {
+        writingStyle: String(t.writingStyle ?? 'card').trim() || 'card',
+        resistance: String(t.resistance ?? 'card').trim() || 'card',
+        pov: String(t.pov ?? 'card').trim() || 'card',
+        hudTheme: String(t.hudTheme ?? 'clean').trim() || 'clean',
+    };
+
+    const tags = Array.isArray(raw.tags)
+        ? [...new Set(raw.tags.map(x => String(x ?? '').trim()).filter(Boolean))]
+        : [];
+
+    const oppHidden = raw.opposition?.depth === 'hidden';
+    const oppositionSurface = oppHidden ? '' : String(raw.oppositionSurface ?? '').trim();
+
+    return {
+        hasPreflight,
+        cardKind,
+        grounding,
+        worldFabric,
+        toggles,
+        tags,
+        oppositionSurface,
+    };
 }
 
 // ---------------------------------------------------------------------------
