@@ -1,12 +1,12 @@
 # Persona Weaver — handoff for coding agents
 
-Repo `inathael-58/SillyTavern-PersonaWeaver` (public) · SillyTavern extension · version **0.9.0** · default branch `main` · handoff written 2026-12-09.
+Repo `inathael-58/SillyTavern-PersonaWeaver` (public) · SillyTavern extension · version **0.10.0** · default branch `main` · handoff written 2026-12-20.
 
 The README is the user guide (Thai). This file is for whoever changes the code.
 
 ## What it does
 
-Turns a rough persona into a layered one (inner conflict, voice samples, what each side knows, rules for writing the user's turns), mines the user's real chat style, evolves the persona after an arc, splits detail into a lorebook. ST 1.19+.
+Turns a rough persona into a layered one (inner conflict, voice samples, what each side knows, rules for writing the user's turns), mines the user's real chat style, evolves the persona after an arc, splits detail into a lorebook. Integrates with Cadence (`v0.5.6+`) Pre-Flight world context (with HTML-stripped card + Constant Lore fallback). ST 1.19+.
 
 ## Where its data lives
 
@@ -14,25 +14,25 @@ Extension settings (`extension_settings[MODULE]`).
 
 ## Talks to
 
-`globalThis.PersonaWeaver`. Slash `/persona-weaver`.
+`globalThis.PersonaWeaver`. Reads `globalThis.Cadence.getWorldContext(botKey)` / `openPreflight()` and listens to `cadence:preflight_saved`. Slash `/persona-weaver`.
 
 ## Files
 
-- `README.md` (100 lines) — User guide (Thai).
-- `api.js` (130 lines) — One request to the picked API. **No silent fallback**: index.js asks the user (unlike Lore Master / Memory Hub).
-- `core.js` (721 lines) — Persona Weaver — pure helpers. No SillyTavern imports here, so everything in this file can be tested in plain Node.
-- `diagnostics.js` (161 lines) — Shared file (same in every repo). Copy whole; never edit here only.
-- `i18n.js` (522 lines) — UI strings; a test checks every language has the same keys.
-- `index.js` (1927 lines) — Persona Weaver — SillyTavern extension. Turns a rough persona into a layered one (inner conflict, voice samples, asymmetric knowledge, turn-writing rules), mines your…
-- `manifest.json` (13 lines) — ST extension manifest.
-- `prompts.js` (527 lines) — Prompt builders. User text goes through `maskMacros()` because `generateRaw()` substitutes {{user}}/{{char}}; the model sees [[user]]/[[char]] and index.js restores them.
-- `style.css` (1089 lines) — Persona Weaver — uses SillyTavern theme variables so it follows custom themes.
-- `test/core.test.mjs` (640 lines) — tests
-- `theme-palette.js` (247 lines) — Shared file (same in every repo). Copy whole; never edit here only.
+- `README.md` — User guide (English).
+- `api.js` — One request to the picked API. **No silent fallback**: index.js asks the user (unlike Lore Master / Memory Hub).
+- `core.js` — Persona Weaver — pure helpers (`stripBotCodeNoise`, `extractConstantLore`, `sanitizeCadenceContext`, `SIZES`, parsing, macro masking). No SillyTavern imports here, so everything in this file can be tested in plain Node.
+- `diagnostics.js` — Shared file (same in every repo). Copy whole; never edit here only.
+- `i18n.js` — UI strings; a test checks every language has the same keys.
+- `index.js` — Persona Weaver — SillyTavern extension. Token-saving Cadence bridge + Constant Lore fallback, Step 1 `cadenceNotice`, overlay UI, version check.
+- `manifest.json` — ST extension manifest (`version: "0.10.0"`).
+- `prompts.js` — Prompt builders (`cadenceWorldBlock`, world-card `ASYMMETRY`, world-legal `WILD` ideas). User text goes through `maskMacros()` because `generateRaw()` substitutes {{user}}/{{char}}; the model sees [[user]]/[[char]] and index.js restores them.
+- `style.css` — Persona Weaver — uses SillyTavern theme variables so it follows custom themes.
+- `test/core.test.mjs` — Node unit tests (`node --test test/core.test.mjs`).
+- `theme-palette.js` — Shared file (same in every repo). Copy whole; never edit here only.
 
 ## Build, test, release
 
-- No automated tests. Check changes by reasoning and, for UI, on a phone-width screen.
+- Tests: `node --test test/core.test.mjs`. Run before every commit.
 - Release: bump `manifest.json` version **and** `const VERSION` in `index.js` together.
 
 ## Watch out
@@ -43,6 +43,7 @@ Extension settings (`extension_settings[MODULE]`).
 
 ## Latest changes (newest first)
 
+- 2026-12-20 Deepen world-rooted persona weaving, strip card/lore HTML noise, add Constant Lore fallback, and integrate Cadence Pre-Flight world-context bridge (0.10.0)
 - 2026-12-05 Evolve: grow a sparse persona into a new, more detailed one with the same name (0.9.0)
 - 2026-11-23 DeepSeek profiles answer without thinking by default (0.8.11)
 - 2026-11-23 Busy spinner keeps turning under Reduced Motion, just slower

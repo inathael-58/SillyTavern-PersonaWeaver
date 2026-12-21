@@ -254,6 +254,16 @@ export const STRINGS = {
         setTimeout: 'Seconds to wait for an answer',
         setSize: 'Default persona size',
         setOpen: 'Open Persona Weaver',
+
+        cadenceLinked: 'Linked world context from Cadence (saves tokens)',
+        cadenceOff: 'Cadence world context paused (using card + Constant Lore)',
+        cadencePreview: 'View imported world context',
+        cadenceUse: 'Use Cadence world context (skips sending raw Constant Lore)',
+        cadenceNotScanned: 'Cadence has not scanned this bot yet',
+        cadenceNotScannedHint: 'Using card + Constant Lore fallback for now. Scan once in Cadence to save tokens.',
+        cadenceScanBtn: 'Scan world with Cadence',
+        cadenceKindWorld: 'World / Narrator card',
+        cadenceKindChar: 'Single character card',
     },
     th: {
         title: 'Persona Weaver',
@@ -507,6 +517,16 @@ export const STRINGS = {
         setTimeout: 'รอคำตอบนานสุด (วินาที)',
         setSize: 'ขนาดเพอร์โซนาเริ่มต้น',
         setOpen: 'เปิด Persona Weaver',
+
+        cadenceLinked: 'เชื่อมข้อมูลโลกจาก Cadence แล้ว (ประหยัดโทเคน)',
+        cadenceOff: 'พักการใช้ข้อมูลจาก Cadence ชั่วคราว (ใช้การ์ด + Constant Lore แทน)',
+        cadencePreview: 'ดูข้อมูลโลกที่ดึงมาจาก Cadence',
+        cadenceUse: 'ใช้ข้อมูลโลกจาก Cadence (ข้ามการส่ง Constant Lore ดิบ)',
+        cadenceNotScanned: 'ยังไม่ได้สแกนบอทนี้ด้วย Cadence',
+        cadenceNotScannedHint: 'ระหว่างนี้ใช้ข้อมูลจากการ์ด + Constant Lore แทน กดสแกนครั้งเดียวใน Cadence เพื่อประหยัดโทเคน',
+        cadenceScanBtn: 'สแกนโลกด้วย Cadence',
+        cadenceKindWorld: 'การ์ดโลก·ผู้บรรยาย',
+        cadenceKindChar: 'ตัวละครเดี่ยว',
     },
 };
 

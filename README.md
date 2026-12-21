@@ -32,15 +32,17 @@ The persona is in the prompt on every turn, so Weaver writes to a budget:
 
 | Size | Budget | Conflicts | Samples | Knows | Rules |
 |---|---|---|---|---|---|
-| Lean (default) | ~280 tokens | 2 | 3 | 2 | 3 |
-| Standard | ~440 tokens | 3 | 4 | 3 | 4 |
-| Rich | ~700 tokens | 4 | 5 | 4 | 5 |
+| Lean (default) | ~320 tokens | 2 | 3 | 2 | 3 |
+| Standard | ~480 tokens | 3 | 4 | 3 | 4 |
+| Rich | ~760 tokens | 4 | 5 | 4 | 5 |
 
 The model is told the budget and per-block word limits, asked never to repeat a fact across blocks, and the line counts are cut to size on its output too. The token count at the bottom shows `used / budget`; when it is over, **Condense** (the compress button) rewrites the filled layers down to the budget in one request, keeping the facts. Evolve (Adjust) may replace what is no longer true but must not grow a layer; Evolve (Grow a new stage) writes to a larger size on purpose.
 
 ## What it does
 
 The Weave tab is four numbered steps you can fold away: **1 Basics** (new or existing persona, the bot, gender and pronouns), **2 Concept** (your notes, or ideas from the bot turned into a premise), **3 Weave and name**, **4 Lorebook** (optional). A step shows a tick once it is done.
+
+**Cadence Pre-Flight bridge & Constant Lore fallback.** When [Cadence](https://github.com/inathael-58/SillyTavern-Cadence) (`v0.5.6+`) has scanned the picked bot, Weaver automatically reuses its spoiler-free World Grounding and World Fabric (era, logic boundaries, social strata, culture/naming, protagonist hooks, narrative style) and skips sending raw Constant Lore to save tokens. When Cadence is not installed, not scanned yet, or toggled off in Step 1, Weaver strips HTML/CSS/SVG noise from the card and falls back to the bot's enabled Constant Lore entries (skipping GM-only/secret/rules entries). World/Narrator cards automatically adapt `ASYMMETRY` to factions and society, and `WILD` ideas stay strictly world-legal whenever era or logic boundaries are known.
 
 **Bots that fix your role.** Many cards already decide who `{{user}}` is (a disciple of this sect, the new maid, the reborn deity who doesn't know it yet). Weaver reads that from the card: sections whose heading reads like the premise or the player's role, lines such as "`{{user}}` is…", and the scenario, wherever they sit in a long description. Writing rules ("never write `{{user}}`'s dialogue") and mechanics are skipped. When a role is found, step 1 says so and shows what was read. Ideas, weaving, names and lore then stay inside that role: the ideas vary the *person* (temperament, motives, habits, private secrets, a hidden reason for being there) instead of changing what the card fixes, and anything the card keeps from `{{user}}` stays out of the persona. Tick *Let ideas break out of this role* to treat it as a starting point instead.
 
