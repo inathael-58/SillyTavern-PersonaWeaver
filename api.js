@@ -77,9 +77,47 @@ export class ThinkingOnly extends Error {
     }
 }
 
+/** Extract searchable text from any thrown API or backend error object. */
+function errorText(err) {
+    if (!err) return '';
+    if (typeof err === 'string') return err;
+    const parts = [
+        err.code,
+        err.message,
+        err.statusText,
+        err.cause?.message ?? err.cause,
+        err.error?.message ?? err.error,
+        err.response?.data?.error?.message ?? err.response?.data,
+        err.data?.error?.message ?? err.data,
+    ];
+    return parts
+        .map(v => {
+            if (typeof v === 'string') return v;
+            if (v && typeof v === 'object') {
+                try { return JSON.stringify(v); } catch { return ''; }
+            }
+            return '';
+        })
+        .filter(Boolean)
+        .join(' ');
+}
+
+/**
+ * True when a backend error indicates a thinking model (such as Google Gemini) hit
+ * MAX_TOKENS before returning any visible output (e.g. `model.output_truncated:
+ * Google Gemini reached MAX_TOKENS before returning visible output`).
+ */
+export function isThinkingTruncationError(err) {
+    const text = errorText(err);
+    if (!text) return false;
+    if (/\boutput_truncated\b/i.test(text)) return true;
+    return /\bMAX_TOKENS\b/i.test(text)
+        && /(before returning visible output|no visible output|no text|empty|thought|thinking|reasoning|truncat)/i.test(text);
+}
+
 /**
  * Send one request. Throws on timeout, empty answer or API error, and ThinkingOnly when the
- * model sent back reasoning but no answer.
+ * model sent back reasoning (or hit MAX_TOKENS with no visible output) and wrote no answer.
  * @param {string} src 'main' or a profile id
  * @param {{systemPrompt:string, prompt:string}} p
  * @param {number} maxTokens
@@ -92,6 +130,7 @@ export async function send(src, p, maxTokens, timeoutMs, msg, opts = {}) {
     const seconds = Math.round(timeoutMs / 1000);
     let out;
     let reasoning = '';
+    let finishReason = '';
     if (src === 'main') {
         let timer;
         const timeout = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(msg.timeout(seconds))), timeoutMs); });
@@ -100,6 +139,9 @@ export async function send(src, p, maxTokens, timeoutMs, msg, opts = {}) {
                 c.generateRaw({ prompt: p.prompt, systemPrompt: p.systemPrompt, responseLength: maxTokens, trimNames: false }),
                 timeout,
             ]);
+        } catch (e) {
+            if (isThinkingTruncationError(e)) throw new ThinkingOnly(msg.thinking(maxTokens), maxTokens);
+            throw e;
         } finally { clearTimeout(timer); }
     } else {
         const svc = c.ConnectionManagerRequestService;
@@ -116,14 +158,18 @@ export async function send(src, p, maxTokens, timeoutMs, msg, opts = {}) {
             const res = await svc.sendRequest(src, messages, maxTokens, { stream: false, signal: ac.signal, extractData: true, includePreset: true }, override);
             out = typeof res === 'string' ? res : String(res?.content ?? '');
             reasoning = typeof res === 'string' ? '' : String(res?.reasoning ?? '');
+            if (res && typeof res === 'object') {
+                finishReason = String(res.finish_reason ?? res.finishReason ?? res.response?.candidates?.[0]?.finishReason ?? '');
+            }
         } catch (e) {
             if (ac.signal.aborted) throw new Error(msg.timeout(seconds));
+            if (isThinkingTruncationError(e)) throw new ThinkingOnly(msg.thinking(maxTokens), maxTokens);
             throw e;
         } finally { clearTimeout(timer); }
     }
     const { text, thinking } = splitThinking(out, reasoning);
     if (!text.trim()) {
-        if (thinking) throw new ThinkingOnly(msg.thinking(maxTokens), maxTokens);
+        if (thinking || /^MAX_TOKENS$/i.test(finishReason)) throw new ThinkingOnly(msg.thinking(maxTokens), maxTokens);
         throw new Error(msg.empty);
     }
     return text;
