@@ -3,18 +3,18 @@
 // {{user}}/{{char}} itself; the model sees [[user]]/[[char]] and index.js restores them.
 //
 // The persona is sent on every turn, so every block is written to a size budget (core.SIZES).
-// The line caps asked for here are also enforced on the output by core.fitLayer().
+// The editor checks model output against the requested line caps before applying it.
 
-import { SECTION_KEYS, LABELS, maskMacros, formatStats, sizeSpec, ideaSplit, NAMES_PER_BATCH } from './core.js';
+import { SECTION_KEYS, LABELS, maskMacros, formatStats, freedomKey, sizeSpec, ideaSplit, NAMES_PER_BATCH } from './core.js';
 
 const PRINCIPLES = `You are a character-writing editor for a roleplay platform. You write persona sheets for the PLAYER's character, called [[user]] in the sheet. Another AI reads the sheet on EVERY turn to roleplay with [[user]] or to write [[user]]'s turns, so every line must earn its place.
 
 What makes a persona strong:
-- People are defined by tensions and real costs, not generic adjectives. "Brave, kind, smart" describes nobody. Contradictions rooted in the world's values and hierarchy describe someone.
-- Anchor every layer in concrete details from the bot's world: real occupation or standing, era-authentic clothing and materials, cultural customs, social friction, and lived habits.
+- Use a present motive, habit or trade-off to explain behavior. Leave room for more than one believable response. Show a life outside the main relationship through an ordinary pleasure, skill or flaw when supported.
+- Ground details in the established era, culture and rules of the world. Respect fixed roles and what each character can know. Keep GM-only material out of all outputs, including summaries, examples and lore.
 - Voice is shown with exact lines, not described. A model copies examples far better than it follows descriptions.
 - Specific beats generic. Replace any line that could belong to an unrelated setting with one that only fits this world.
-- Never contradict what the author wrote or the world's established era and rules. Keep their facts intact.
+- Preserve the author's facts, identity, relationships and deliberate gaps. Treat uncertain interpretations as viewpoints. Never invent a secret, wound or romance to fill space, or decide future feelings, choices or outcomes for either side.
 
 How to stay compact without losing depth:
 - Use compact, world-rooted specificity: cut filler, throat-clearing, and generic adjective lists, while keeping concrete in-world nouns, materials, customs, and costs.
@@ -86,23 +86,45 @@ export function isWorldCard(charCard, cadenceCtx) {
     return WORLD_CARD_HINT_RE.test(probe);
 }
 
-/** Block instructions for one size, adapted for world cards and Cadence writing style. */
-export function blockSpecs(size, { worldCard = false, writingStyle = '' } = {}) {
+const FREEDOM_RULES = {
+    open: 'Fill gaps with observable present details, plausible wants and ways of coping. Leave unstated deep causes, backstory, relationships, major secrets and conclusions open.',
+    balanced: 'Add modest, setting-consistent motives or small pieces of history when they explain behavior. Leave unresolved tensions open.',
+    defined: 'Develop setting-consistent history, beliefs, flaws and ties where useful. Respect deliberate gaps and leave future choices open.',
+};
+
+export function freedomRule(freedom, task) {
+    const level = freedomKey(freedom);
+    const taskRule = {
+        condense: 'Condense only existing material. Preserve hedges and who holds each viewpoint. Add no detail at any freedom level.',
+        mine: 'Use only the player’s messages as evidence of style. Never infer intent, relationships or history from dialogue. Sample lines illustrate voice and establish no events.',
+        evolve: 'Evidence from the player outranks permission to add detail. Distinguish isolated events and other characters’ beliefs from lasting changes; leave unsupported changes out.',
+        grow: 'Evidence from the player and explicit author facts outrank permission to add detail. A focus can name a thread without confirming its outcome. Keep the rest as open as the seed left it.',
+        ideas: 'Each idea is a separate hypothetical option. Unchosen ideas establish no facts. The freedom limit applies to FIT and WILD ideas alike.',
+        names: 'Meanings and gimmicks are options until chosen. In Open, offer a mundane or stylistic hook; a name alone establishes no fate, power, curse or hidden tie.',
+        gimmick: 'Use only the author-approved name details. Do not turn a name into new canon beyond what was chosen.',
+        lore: 'Expand only author-authorized material. An entry is optional; preserve the full Persona and keep hidden information and future outcomes out.',
+    }[task];
+    return `CREATIVE FREEDOM (${level.toUpperCase()}, applies only to AI additions): ${FREEDOM_RULES[level]}${taskRule ? ` ${taskRule}` : ''}`;
+}
+
+/** Block instructions for one size, adapted for the task, card kind and Cadence writing style. */
+export function blockSpecs(size, { worldCard = false, writingStyle = '', task = 'weave' } = {}) {
     const s = sizeSpec(size);
     const L = s.lines;
     const w = s.lineWords;
+    const exact = task === 'weave' || task === 'mine' ? 'exactly' : 'at most';
     const styleDesc = CADENCE_STYLE_DESCRIPTORS[String(writingStyle || '').trim()] || '';
-    const styleNote = styleDesc ? ` Match the setting's era and narrative style (${writingStyle}: ${styleDesc}).` : ' Align diction, register, pronouns, and forms of address with the setting\'s era and culture.';
+    const styleNote = styleDesc ? ` Match the setting's era and narrative style (${writingStyle}: ${styleDesc}).` : ' Match the setting’s era and register.';
+    const others = worldCard ? 'society, factions, or peers' : '[[char]]';
+    const handoff = worldCard ? 'the scene and its other characters' : '[[char]]';
     return {
-        core: `CORE: at most ${s.coreWords} words. Anchor [[user]] in this specific world: concrete in-world standing, occupation or affiliation, immediate desire, and a real vulnerability or cost tying [[user]] to the setting. Keep every fact that shapes how [[user]] acts now; leave looks to LOOK.`,
-        look: `LOOK: at most ${s.lookWords} words of what others see and notice: build and height, face, hair and eyes, era- and class-appropriate attire and materials, physical marks of their trade or life, plus one memorable detail (a scar, a scent, a way of standing). Concrete nouns fitting the story's world; no generic beauty adjectives. Keep any appearance the author or the opening scene already gave, exactly.`,
-        tension: `TENSION: exactly ${L.tension} one-line contradictions, at most ${w} words each, written as pairs: wants X / needs Y; says A / means B; fears C / hides it by doing D. Anchor each contradiction in this world's values, social hierarchy, or real costs (never generic psychology pairs).`,
-        voice: `VOICE: at most ${s.voiceWords} words on how [[user]] talks: diction, register, pronouns or forms of address, rhythm, verbal habits, and what they never say.${styleNote} Do not repeat what the samples already show.`,
-        samples: `SAMPLES: exactly ${L.samples} lines of dialogue in this exact voice, one per line, each starting with its situation in parentheses: ${moods(L.samples)}. At most ${w} words each.${styleNote} Dialogue only, no narration.`,
-        asymmetry: worldCard
-            ? `ASYMMETRY: exactly ${L.asymmetry} lines, at most ${w} words each: what [[user]] hides from society, factions, or peers; what the world misjudges about [[user]]; and a secret debt, loyalty, or tie anchored to a real faction, person, or place in this setting. Build on the notes and world context; invent only plausible, world-fitting details.`
-            : `ASYMMETRY: exactly ${L.asymmetry} lines, at most ${w} words each: what [[user]] hides from or knows about [[char]] that [[char]] does not; what [[char]] suspects or misreads about [[user]]. Build on the notes and character card; invent only small, plausible details.`,
-        rules: `RULES: exactly ${L.rules} short imperative lines, at most ${w} words each, for an AI writing [[user]]'s turns. Only what is specific to this player: turn length, point of view and tense, formatting. One line must say never to act or speak for [[char]] and how to end a turn so [[char]] has something to answer. Skip generic writing advice.`,
+        core: `CORE: at most ${s.coreWords} words. Show concrete standing, a value [[user]] protects, a current goal, and its cost or effect on how [[user]] sees the world. Leave future feelings open.`,
+        look: `LOOK: at most ${s.lookWords} words. Keep established appearance and show observable, era-appropriate details of daily life: attire, materials, posture, or signs of a trade. Do not invent scars or violence for drama.`,
+        tension: `TENSION: at most ${L.tension} lines (zero is fine), at most ${w} words each. Show competing motives or a way of coping that has a cost, when supported. Leave some choices open.`,
+        voice: `VOICE: at most ${s.voiceWords} words. Describe tendencies when [[user]] is at ease or on guard: diction, rhythm, pronouns and forms of address.${styleNote} Keep the established voice.`,
+        samples: `SAMPLES: ${exact} ${L.samples} lines, at most ${w} words each. Dialogue only, with parenthesized situations${exact === 'exactly' ? `: ${moods(L.samples)}` : ''}. Let subtext show. Examples establish no events.${styleNote}`,
+        asymmetry: `ASYMMETRY: at most ${L.asymmetry} lines (zero is fine), at most ${w} words each. Attribute knowledge, misunderstandings or blind spots to [[user]] or ${others}. Keep viewpoints distinct from facts; keep GM-only information out.`,
+        rules: `RULES: ${exact} ${L.rules} short imperative lines, at most ${w} words each. Specify turn length, point of view, tense or format as supported. Leave a handoff to ${handoff}; never speak, act or decide for others or prescribe a relationship outcome.`,
     };
 }
 
@@ -124,8 +146,14 @@ export function languageRule(lang) {
  */
 export const NOT_A_CLUE = 'The author may write notes in their own language (Thai, for example). That language says nothing about [[user]]: [[user]]\'s nationality, ethnicity, culture, names, places, food and customs come from [[char]]\'s world as the card shows it, never from the language the notes are written in. Make [[user]] come from somewhere else only when the notes or the card say so in words.';
 
-function systemFor(lang) {
-    return `${PRINCIPLES}\n\n${NOT_A_CLUE}\n\n${languageRule(lang)}`;
+function systemFor(lang, freedom, task) {
+    return [
+        PRINCIPLES,
+        NOT_A_CLUE,
+        languageRule(lang),
+        freedomRule(freedom, task),
+        'If the chosen premise directly contradicts the author’s latest explicit instructions, return only <<CONFLICT>> with a short description of the conflict and <</CONFLICT>>. This takes precedence over the requested output format. Do not invent a reconciliation.',
+    ].join('\n\n');
 }
 
 function blockFormat(keys) {
@@ -153,7 +181,7 @@ function roleBlock(charCard) {
     if (charCard?.roleLocked === false) {
         return `[[user]]'S DEFAULT ROLE IN THIS CARD (the author allows departing from it; keep only what the premise does not replace):\n${maskMacros(role)}`;
     }
-    return `[[user]]'S ROLE, FIXED BY THE CARD (hard canon: the persona lives INSIDE this role and never replaces or contradicts it: same origin, status, condition, teacher, belongings and situation. Build personality, motives, history before the story, habits and private secrets around it. Anything the card says [[user]] does not know stays unknown to [[user]]: never state it, never let the persona know it):\n${maskMacros(role)}`;
+    return `[[user]]'S ROLE, FIXED BY THE CARD (hard canon: the persona lives INSIDE this role and never replaces or contradicts it: same origin, status, condition, teacher, belongings and situation. Develop the person within the role only as evidence and the freedom setting allow. Anything the card says [[user]] does not know stays unknown to [[user]]: never state it, never let the persona know it):\n${maskMacros(role)}`;
 }
 
 export function charBlock(charCard, premise, cadenceCtx) {
@@ -212,9 +240,9 @@ function premiseBlock(premise, locked = false) {
     const p = String(premise ?? '').trim();
     if (!p) return '';
     if (locked) {
-        return `PREMISE (the concept the author chose for [[user]]; it is the FOUNDATION of the persona and every block must express it. It works INSIDE the role the card fixes: where it seems to clash with that role, keep the role and find the reading of the premise that fits it. Over the notes and the current draft, the premise wins):\n${maskMacros(p)}`;
+        return `PREMISE (the concept the author chose for [[user]]; it is the FOUNDATION of the persona. It works INSIDE the role the card fixes. Keep the fixed role when it limits the premise. The premise supersedes outdated parts of the draft):\n${maskMacros(p)}`;
     }
-    return `PREMISE (the concept the author chose for [[user]]; it is the FOUNDATION of the persona. Every block must express it, not just mention it. Where the current draft, the notes or the obvious reading of the card disagree with it, the premise wins. From the opening scene keep only its hard facts (place, moment, who is present) and reinterpret [[user]]'s place in it through the premise):\n${maskMacros(p)}`;
+    return `PREMISE (the concept the author chose for [[user]]; it is the FOUNDATION of the persona. The premise supersedes outdated parts of the draft and guides the interpretation of the opening scene. From the opening scene keep only its hard facts (place, moment, who is present) and reinterpret [[user]]'s place in it through the premise):\n${maskMacros(p)}`;
 }
 
 /** What to tell the model when the author wrote no notes. */
@@ -223,10 +251,10 @@ function notesText(notes, charCard, premise) {
     if (n) return maskMacros(n);
     if (String(premise ?? '').trim()) return '(none beyond the premise)';
     if (roleLocked(charCard)) {
-        return '(none. The card fixes [[user]]\'s role; invent the person inside it: a specific temperament, a want, a private secret the card leaves open, and a way of coping with the situation the card puts [[user]] in.)';
+        return '(none. The card fixes [[user]]\'s role; invent the person inside it: a temperament, a present want, and a way of coping with the situation the card puts [[user]] in.)';
     }
     if (charCard?.text || charCard?.greeting) {
-        return '(none. Invent [[user]] to fit [[char]] and the opening scene: someone with a reason to be there, a want that rubs against [[char]], and a secret worth discovering. Prefer the specific and slightly unexpected over the obvious match.)';
+        return '(none. Invent [[user]] to fit [[char]] and the opening scene: someone with a reason to be there, a present want and a concrete way of responding to the scene. Prefer the specific and slightly unexpected over the obvious match.)';
     }
     return '(none)';
 }
@@ -243,7 +271,7 @@ function notesText(notes, charCard, premise) {
  * @param {{name:string,text:string}} [p.charCard]
  * @param {string} [p.styleNotes] extra evidence, e.g. style statistics
  */
-export function buildWeavePrompt({ keys = SECTION_KEYS, lang, size, name, notes, sections, charCard, styleNotes, premise, gender, pronouns, nameInfo, withNames = false, worldNames = '', nameSource = 'mix', nameScript = '', cadenceCtx = null }) {
+export function buildWeavePrompt({ freedom, keys = SECTION_KEYS, lang, size, name, notes, sections, charCard, styleNotes, premise, gender, pronouns, nameInfo, withNames = false, worldNames = '', nameSource = 'mix', nameScript = '', cadenceCtx = null }) {
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
     const partial = keys.length < SECTION_KEYS.length;
     const worldCard = isWorldCard(charCard, cadenceCtx);
@@ -262,7 +290,7 @@ export function buildWeavePrompt({ keys = SECTION_KEYS, lang, size, name, notes,
     parts.push(`AUTHOR'S ROUGH NOTES (keep their facts; do not contradict):\n${notesText(notes, charCard, premise)}`);
     if (draft) {
         parts.push(hasPremise
-            ? `CURRENT DRAFT (keep what fits the PREMISE and raise its craft; anything that contradicts or ignores the premise is outdated: rewrite it to follow the premise. Do not make it longer):\n${maskMacros(draft)}`
+            ? `CURRENT DRAFT (keep what fits the PREMISE and raise its craft; replace outdated details that conflict with the premise; preserve other facts. Do not make it longer):\n${maskMacros(draft)}`
             : `CURRENT DRAFT (where it already covers a block you write, treat it as the author's intent: keep its facts, raise its craft, do not make it longer):\n${maskMacros(draft)}`);
     }
     const cc = charBlock(charCard, premise, cadenceCtx);
@@ -273,17 +301,16 @@ export function buildWeavePrompt({ keys = SECTION_KEYS, lang, size, name, notes,
     const outKeys = withNames ? [...keys, 'names'] : keys;
 
     parts.push(
-        `${partial ? 'Write ONLY these blocks, consistent with the rest of the draft and without repeating it.' : 'Write all of these blocks.'}\n\n`
+        `${partial ? 'Write ONLY these blocks, consistent with the rest of the draft and without repeating it.' : 'Use these blocks. Leave optional blocks empty when you have no supported proposal.'}\n\n`
         + `${keys.map(k => specs[k]).join('\n')}\n`
         + `${keys.includes('core') && (gender || String(pronouns ?? '').trim()) ? 'CORE opens with [[user]]\'s gender and pronouns in a few words, so any AI reading the sheet uses them (e.g. "Woman, she/her." or "หญิง (เธอ)").\n' : ''}`
-        + `${hasPremise ? 'Check before answering: every block you write must clearly come from the PREMISE.\n' : ''}`
         + `${nib && (keys.includes('core') || keys.length > 1) ? `${NAME_IN_SHEET}\n` : ''}`
         + `${withNames ? `${namesSpec({ source: nameSource, hasWorld: Boolean(wb), script: nameScript, example: charCard?.name, cadenceCtx })} The NAMES block does not count toward the size budget.\n` : ''}`
         + `\n${budgetLine(size)}\n\n`
-        + `Output exactly this format and nothing else:\n${blockFormat(outKeys)}`,
+        + `Output exactly this format and nothing else. Use an empty tag pair for any requested layer with no supported proposal:\n${blockFormat(outKeys)}`,
     );
 
-    return { systemPrompt: systemFor(lang), prompt: parts.join('\n\n') };
+    return { systemPrompt: systemFor(lang, freedom, 'weave'), prompt: parts.join('\n\n') };
 }
 
 /** How the names should be sourced. */
@@ -314,7 +341,7 @@ export function namesSpec({ source = 'mix', hasWorld = false, count = NAMES_PER_
     return `NAMES: exactly ${count} name ideas for [[user]], one per line, as "Full name | meaning | gimmick". `
         + 'A name is a status: give a given name plus family name, or whatever naming form this world uses (clan name, title, epithet, a single name with a byname). '
         + 'Every name must MEAN something: its real meaning in its language of origin, or an in-world meaning or wordplay that fits the setting. MEANING (at most 10 words) says what it means; when a family name carries the weight, say what the family name means. '
-        + 'GIMMICK (at most 20 words) turns that meaning into something playable for [[user]]: an irony between the name and the person, a habit or superstition, a power or a curse, how people react on hearing it, a nickname, the status it carries (old house, fallen house, commoner, foreigner, an alias hiding the truth). The gimmick must fit the premise. '
+        + 'GIMMICK (at most 20 words) turns that meaning into something playable for [[user]]: an irony, an ordinary habit, a nickname, a form of address, or the social standing the name suggests. The gimmick must fit the premise. '
         + 'Each name must fit [[user]]\'s gender and the culture of [[char]]\'s world. Make them varied in meaning, status and sound. '
         + 'Never reuse [[char]]\'s own name or the name of a character already in the world; reuse a family or house only as a deliberate story point and say so in the gimmick. If the card fixes [[user]]\'s role, every name fits that role\'s origin and standing. '
         + 'The culture, sound and script of every name come from [[char]]\'s world (as the card and lorebook write names), NEVER from the output language or the language of the author\'s notes: a Western setting gets Western names in Latin letters even when everything else is written in Thai; a Thai setting gets Thai names in Thai script. Only meaning and gimmick are written in the output language. '
@@ -342,7 +369,7 @@ function worldBlock(worldNames) {
 }
 
 /** Names only: suggestions for the persona's name, without rewriting anything else. */
-export function buildNamesPrompt({ lang, notes, sections, charCard, premise, gender, pronouns, worldNames, source = 'mix', avoid = [], nameScript = '', cadenceCtx = null }) {
+export function buildNamesPrompt({ freedom, lang, notes, sections, charCard, premise, gender, pronouns, worldNames, source = 'mix', avoid = [], nameScript = '', cadenceCtx = null }) {
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
     const parts = [];
     const id = identityBlock(gender, pronouns, lang);
@@ -362,11 +389,11 @@ export function buildNamesPrompt({ lang, notes, sections, charCard, premise, gen
         `${namesSpec({ source, hasWorld: Boolean(wb), script: nameScript, example: charCard?.name, cadenceCtx })}\n\n`
         + 'Output exactly this format and nothing else:\n<<NAMES>>\nFull name | meaning | gimmick\n<</NAMES>>',
     );
-    return { systemPrompt: systemFor(lang), prompt: parts.join('\n\n') };
+    return { systemPrompt: systemFor(lang, freedom, 'names'), prompt: parts.join('\n\n') };
 }
 
 /** Meaning and gimmick for a name the author typed themselves. */
-export function buildNameMeaningPrompt({ lang, name, notes, sections, charCard, premise, gender, pronouns, cadenceCtx = null }) {
+export function buildNameMeaningPrompt({ freedom, lang, name, notes, sections, charCard, premise, gender, pronouns, cadenceCtx = null }) {
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
     const parts = [`THE NAME: ${maskMacros(name)}`];
     const id = identityBlock(gender, pronouns, lang);
@@ -380,21 +407,26 @@ export function buildNameMeaningPrompt({ lang, name, notes, sections, charCard, 
     if (cc) parts.push(cc);
     parts.push(
         'Give the meaning of THE NAME and a gimmick for [[user]]. MEANING (at most 10 words): its real meaning in its language of origin; if it has none, a plausible meaning inside this setting, or wordplay, and say which. '
-        + 'GIMMICK (at most 20 words): how that meaning becomes something playable for [[user]] (an irony, a habit or superstition, a power or curse, how others react, a nickname, the status it carries). It must fit the premise and the persona. '
+        + 'GIMMICK (at most 20 words): how that meaning becomes something playable for [[user]] (an irony, an ordinary habit, a nickname, a form of address, or a possible social association). It must fit the premise and the persona. '
         + 'Write meaning and gimmick in the output language; keep the name exactly as given.\n\n'
         + 'Output exactly this format and nothing else:\n<<MEANING>>\nName | meaning | gimmick\n<</MEANING>>',
     );
-    return { systemPrompt: systemFor(lang), prompt: parts.join('\n\n') };
+    return { systemPrompt: systemFor(lang, freedom, 'names'), prompt: parts.join('\n\n') };
 }
 
 /** Name gimmick: work the chosen name's meaning into a sheet that is already written. */
-export function buildNameGimmickPrompt({ lang, size, name, sections, nameInfo, premise, gender, pronouns }) {
+export function buildNameGimmickPrompt({ freedom, lang, size, name, sections, nameInfo, premise, gender, pronouns, notes, charCard, cadenceCtx }) {
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
-    const specs = blockSpecs(size);
+    const specs = blockSpecs(size, { worldCard: isWorldCard(charCard, cadenceCtx), writingStyle: cadenceCtx?.toggles?.writingStyle, task: 'gimmick' });
     const parts = [`PERSONA NAME: ${maskMacros(name || nameInfo?.name || '(unnamed)')}`];
     const id = identityBlock(gender, pronouns, lang);
     if (id) parts.push(id);
-    if (String(premise ?? '').trim()) parts.push(`PREMISE (stay true to it):\n${maskMacros(premise)}`);
+    parts.push(
+        cadenceWorldBlock(cadenceCtx),
+        premiseBlock(premise, roleLocked(charCard)),
+        String(notes ?? '').trim() ? `AUTHOR'S NOTES:\n${maskMacros(notes)}` : '',
+        charBlock(charCard, premise, cadenceCtx),
+    );
     parts.push(nameInfoBlock(nameInfo));
     parts.push(`CURRENT PERSONA SHEET:\n${maskMacros(draft)}`);
     parts.push(
@@ -403,14 +435,14 @@ export function buildNameGimmickPrompt({ lang, size, name, sections, nameInfo, p
         + `${budgetLine(size)}\n\n`
         + 'Output only the changed blocks, in this format:\n<<CORE>>\n(core content)\n<</CORE>>\n<<SAMPLES>>\n(only if changed)\n<</SAMPLES>>',
     );
-    return { systemPrompt: systemFor(lang), prompt: parts.filter(Boolean).join('\n\n') };
+    return { systemPrompt: systemFor(lang, freedom, 'gimmick'), prompt: parts.filter(Boolean).join('\n\n') };
 }
 
 /** Directions for unexpected ideas. The model picks different ones for each wild idea. */
 const WILD_ANGLES = [
     '[[user]] is not what the scene assumes (not human, not alone, not from this time, already dead, the one everyone is looking for)',
-    'a hidden past connection to [[char]] that [[char]] has forgotten, misremembers or never knew about',
-    'a reversal of power or role: [[user]] holds the leverage, the debt, the secret or the authority [[char]] expects to hold',
+    'a surprising present reason to cooperate with [[char]]',
+    'a reversal of power or role: [[user]] holds the practical leverage or authority [[char]] expects to hold',
     'a different genre colliding with this one (comedy, horror, heist, slice of life, political intrigue, cosmic)',
     'a morally grey or outright villainous [[user]] with a sympathetic reason',
     'an absurd but fully playable premise, played completely straight',
@@ -424,23 +456,23 @@ const WILD_ANGLES = [
 const ROLE_WILD_ANGLES = [
     'a temperament nobody expects in this role (the cheerful one under the curse, the schemer in the lowliest post, the coward who keeps volunteering)',
     'a private obsession, skill or hobby that has nothing to do with the role and keeps getting in the way',
-    'a hidden reason for being here that the card leaves open, different from the official one',
-    'a secret tie, debt or grudge with someone in this world, from before the story',
+    'a practical objective that contrasts with the official reason for being here',
+    'an unexpected way of navigating local customs or obligations',
     'a strange way of coping with the situation the card imposes: a ritual, a superstition, a running joke played straight',
-    'a belief or an old wound that bends how they live this role, for better or worse',
+    'an ordinary preference that makes their duties harder or more rewarding',
     'a misunderstanding about themselves that everyone else shares, or that only they believe',
 ];
 
 /**
  * World-legal wild angles used when era or logic boundaries are known.
- * Twists come from hidden standing, ironic motive, secret debts/loyalties, or power inversions
+ * Twists come from unusual standing, ironic motives, obligations, or power inversions
  * strictly within the world's rules — never setting-breaking tropes.
  */
 const WORLD_LEGAL_WILD_ANGLES = [
-    'hidden standing or concealed lineage within this world\'s real social hierarchy (disgraced heir, undercover auditor, illegitimate sibling, deposed official)',
+    'an unexpected position within the established social hierarchy that is visible in the opening scene',
     'an ironic or ulterior motive for being here that stays 100% plausible in this era and setting',
     'a reversal of leverage or debt: [[user]] quietly holds the ledger, witness, contract, or obligation that shifts the balance of power',
-    'a secret loyalty, oath, or debt to a rival faction, guild, house, or local figure in this setting',
+    'an unexpected way to bargain with an established faction, guild, house, or local figure',
     'a morally grey or self-serving [[user]] operating inside the world\'s laws and customs for a sympathetic personal price',
     'an unlikely trade, skill, or lowly occupation in this world whose everyday habits unexpectedly upend the scene',
     'a case of mistaken identity or misread reputation that everyone in this world believes — and [[user]] decides whether to exploit or escape',
@@ -452,7 +484,7 @@ const WORLD_LEGAL_WILD_ANGLES = [
  * @param {'mix'|'fit'|'wild'} [p.mix] how many grounded vs unexpected ideas
  * @param {string[]} [p.avoid] titles already shown, so a new batch does not repeat them
  */
-export function buildIdeasPrompt({ lang, notes, charCard, mix = 'mix', avoid = [], gender, pronouns, cadenceCtx = null }) {
+export function buildIdeasPrompt({ freedom, lang, notes, charCard, mix = 'mix', avoid = [], gender, pronouns, cadenceCtx = null }) {
     const { fit, wild } = ideaSplit(mix);
     const total = fit + wild;
     const locked = roleLocked(charCard);
@@ -463,7 +495,7 @@ export function buildIdeasPrompt({ lang, notes, charCard, mix = 'mix', avoid = [
     );
     const parts = [];
     const id = identityBlock(gender, pronouns, lang);
-    if (id) parts.push(`${id}\nEvery idea keeps this gender${locked || worldLegalWild ? '' : ', even when [[user]] is not human'}.`);
+    if (id) parts.push(`${id}\nEvery idea keeps this gender${locked || worldLegalWild ? '' : ', if an idea considers a non-human role allowed by the setting'}.`);
     const cw = cadenceWorldBlock(cadenceCtx);
     if (cw) parts.push(cw);
     const cc = charBlock(charCard, '', cadenceCtx);
@@ -496,43 +528,48 @@ export function buildIdeasPrompt({ lang, notes, charCard, mix = 'mix', avoid = [
     parts.push(
         `The player is about to start a NEW story${worldCard ? ' in this world' : ' with [[char]]'} and has no persona yet. Propose exactly ${total} persona concepts for [[user]], all different from each other:\n${asks.join('\n')}\n\n`
         + (locked
-            ? 'Each idea: a short, vivid title, then 2-3 short lines: who [[user]] is as a person inside the fixed role; what they want and what they hide; the hook it gives the story. Never contradict the role, and never reveal what the card keeps from [[user]]. At most 45 words per idea.\n\n'
+            ? 'Each idea: a short, vivid title, then 2-3 short lines: who [[user]] is as a person inside the fixed role; what they want and a habit or choice that shows it; the hook it gives the story. Never contradict the role, and never reveal what the card keeps from [[user]]. At most 45 words per idea.\n\n'
             : worldCard
-                ? 'Each idea: a short, vivid title, then 2-3 short lines: [[user]]\'s concrete standing in this world and why they are in this scene; what they want and what they hide from society/factions; the hook it creates. At most 45 words per idea.\n\n'
-                : 'Each idea: a short, vivid title, then 2-3 short lines: who [[user]] is and why they are in this scene; what they want from or hide from [[char]]; the dynamic or the hook it creates. At most 45 words per idea.\n\n')
+                ? 'Each idea: a short, vivid title, then 2-3 short lines: [[user]]\'s concrete standing in this world and why they are in this scene; what they want and how they navigate society or factions; the hook it creates. At most 45 words per idea.\n\n'
+                : 'Each idea: a short, vivid title, then 2-3 short lines: who [[user]] is and why they are in this scene; what they want and how they might respond to [[char]]; the dynamic or the hook it creates. At most 45 words per idea.\n\n')
         + 'Output exactly this format and nothing else, with fit or wild as the second field:\n@@IDEA | fit | Title\n(2-3 lines)\n@@IDEA | wild | Title\n(2-3 lines)',
     );
-    return { systemPrompt: systemFor(lang), prompt: parts.join('\n\n'), count: total };
+    return { systemPrompt: systemFor(lang, freedom, 'ideas'), prompt: parts.join('\n\n'), count: total };
 }
 
 /** Condense: rewrite every filled block so the whole sheet fits the size budget. */
-export function buildCondensePrompt({ lang, size, name, sections, premise, gender, pronouns, nameInfo }) {
+export function buildCondensePrompt({ freedom, lang, size, name, sections, premise, gender, pronouns, nameInfo, notes, charCard, cadenceCtx }) {
     const keys = SECTION_KEYS.filter(k => String(sections?.[k] ?? '').trim());
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
-    const specs = blockSpecs(size);
+    const specs = blockSpecs(size, { worldCard: isWorldCard(charCard, cadenceCtx), task: 'condense' });
     const prompt = [
         `PERSONA NAME: ${maskMacros(name || '(unnamed)')}`,
         identityBlock(gender, pronouns, lang),
-        String(premise ?? '').trim() ? `PREMISE (keep it intact while cutting):\n${maskMacros(premise)}` : '',
+        cadenceWorldBlock(cadenceCtx),
+        premiseBlock(premise, roleLocked(charCard)),
+        String(notes ?? '').trim() ? `AUTHOR'S NOTES (constraints only; add nothing to the sheet):\n${maskMacros(notes)}` : '',
+        charBlock(charCard, premise, cadenceCtx),
         nameInfoBlock(nameInfo) ? `${nameInfoBlock(nameInfo)} Keep the name's meaning and gimmick while cutting.` : '',
         `CURRENT PERSONA SHEET (too long):\n${maskMacros(draft)}`,
-        'Rewrite every block below so the sheet becomes much shorter. Keep every fact that changes how [[user]] acts or speaks; merge duplicates across blocks; drop flourish, filler and anything generic. Keep the author\'s strongest exact lines in SAMPLES. Do not add anything new.\n\n'
+        'Condense the filled blocks below. Keep established facts and preserve hedges and viewpoint attribution. Remove repetition and filler first. Keep the author\'s strongest exact lines in SAMPLES. Add nothing.\n\n'
         + `${keys.map(k => specs[k]).join('\n')}\n\n`
         + `${budgetLine(size)}\n\n`
         + `Output exactly this format and nothing else:\n${blockFormat(keys)}`,
     ].filter(Boolean).join('\n\n');
-    return { systemPrompt: systemFor(lang), prompt, keys };
+    return { systemPrompt: systemFor(lang, freedom, 'condense'), prompt, keys };
 }
 
 /** Mine: derive voice, samples and writing rules from the player's real messages. */
-export function buildMinePrompt({ lang, size, name, transcript, stats, sections, gender, pronouns }) {
+export function buildMinePrompt({ freedom, lang, size, name, transcript, stats, sections, gender, pronouns, charCard, cadenceCtx }) {
     const keys = ['voice', 'samples', 'rules'];
-    const specs = blockSpecs(size);
+    const specs = blockSpecs(size, { worldCard: isWorldCard(charCard, cadenceCtx), writingStyle: cadenceCtx?.toggles?.writingStyle, task: 'mine' });
     const n = sizeSpec(size).lines.samples;
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
     const parts = [
         `PERSONA NAME: ${maskMacros(name || '(unnamed)')}`,
         identityBlock(gender, pronouns, lang),
+        cadenceWorldBlock(cadenceCtx),
+        roleBlock(charCard),
         `STATISTICS (computed from the player's messages, treat as fact):\n${formatStats(stats)}`,
         `THE PLAYER'S OWN MESSAGES, oldest first:\n${maskMacros(transcript)}`,
     ];
@@ -540,30 +577,34 @@ export function buildMinePrompt({ lang, size, name, transcript, stats, sections,
     parts.push(
         'Study how this player really writes, then produce:\n'
         + `${specs.voice}\n`
-        + `SAMPLES: exactly ${n} lines in the situations ${moods(n)}. Quote or condense REAL lines from the messages whenever a fitting one exists; only invent a line when none fits, and match how this player really writes. Dialogue only, short.\n`
+        + `SAMPLES: exactly ${n} lines in the situations ${moods(n)}. Quote or condense REAL lines from the messages whenever a fitting one exists; when none fits, write a style-only example without adding facts or implying intent. Dialogue only, short.\n`
         + `${specs.rules} Ground them in the statistics (turn length, question habit, action markup, dialogue style).\n\n`
         + `${budgetLine(size)}\n\n`
         + `Output exactly this format and nothing else:\n${blockFormat(keys)}`,
     );
-    return { systemPrompt: systemFor(lang), prompt: parts.filter(Boolean).join('\n\n') };
+    return { systemPrompt: systemFor(lang, freedom, 'mine'), prompt: parts.filter(Boolean).join('\n\n') };
 }
 
 /** Evolve: propose a minimal patch after the story has moved on. */
-export function buildEvolvePrompt({ lang, size, name, sections, transcript, gender, pronouns }) {
+export function buildEvolvePrompt({ freedom, lang, size, name, sections, transcript, gender, pronouns, premise, notes, charCard, cadenceCtx }) {
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
     const prompt = [
         `PERSONA NAME: ${maskMacros(name || '(unnamed)')}`,
         identityBlock(gender, pronouns, lang),
+        cadenceWorldBlock(cadenceCtx),
+        premiseBlock(premise, roleLocked(charCard)),
+        String(notes ?? '').trim() ? `AUTHOR'S NOTES:\n${maskMacros(notes)}` : '',
+        charBlock(charCard, premise, cadenceCtx),
         `CURRENT PERSONA SHEET:\n${maskMacros(draft)}`,
         `RECENT STORY (oldest first):\n${maskMacros(transcript)}`,
-        'Decide what the recent story has genuinely changed about [[user]]: beliefs, wounds, secrets now revealed, relationship with [[char]], new habits, new ways of speaking.\n'
+        'Propose only changes the player establishes in the recent story, such as a changed habit, belief or way of speaking.\n'
         + 'Output ONLY the blocks that truly need to change, fully rewritten (not diffs), keeping every still-true fact. Do not rewrite a block for style alone. A changed block must not be longer than before: replace what is no longer true instead of adding to it. If nothing has changed, output only the SUMMARY block saying so.\n'
-        + 'Block names you may use: CORE, LOOK, TENSION, VOICE, SAMPLES, ASYMMETRY, RULES. LOOK changes only for real reasons (a new scar, a disguise, cut hair). Block formats are the same as in the current sheet.\n'
+        + `${Object.values(blockSpecs(size, { worldCard: isWorldCard(charCard, cadenceCtx), writingStyle: cadenceCtx?.toggles?.writingStyle, task: 'evolve' })).join('\n')}\n`
         + `${budgetLine(size)}\n`
         + 'Finish with a SUMMARY block: one short line per changed block explaining what changed and which moment in the story caused it.\n\n'
         + 'Output format:\n<<TENSION>>\n(only if changed)\n<</TENSION>>\n<<SUMMARY>>\n(one line per change)\n<</SUMMARY>>',
     ].filter(Boolean).join('\n\n');
-    return { systemPrompt: systemFor(lang), prompt };
+    return { systemPrompt: systemFor(lang, freedom, 'evolve'), prompt };
 }
 
 /**
@@ -575,11 +616,11 @@ export function buildEvolvePrompt({ lang, size, name, sections, transcript, gend
  * @param {string} [p.size] the size of the grown sheet (usually one step above the seed's)
  * @param {string} [p.transcript] the recent story; may be empty when the focus says enough
  */
-export function buildGrowPrompt({ lang, size, name, sections, transcript, focus, charCard, premise, gender, pronouns, nameInfo, cadenceCtx = null }) {
+export function buildGrowPrompt({ freedom, lang, size, name, sections, transcript, focus, notes, charCard, premise, gender, pronouns, nameInfo, cadenceCtx = null }) {
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
     const worldCard = isWorldCard(charCard, cadenceCtx);
     const writingStyle = cadenceCtx?.toggles?.writingStyle || '';
-    const specs = blockSpecs(size, { worldCard, writingStyle });
+    const specs = blockSpecs(size, { worldCard, writingStyle, task: 'grow' });
     const f = String(focus ?? '').trim();
     const story = String(transcript ?? '').trim();
     const keys = [...SECTION_KEYS, 'title', 'summary'];
@@ -588,20 +629,21 @@ export function buildGrowPrompt({ lang, size, name, sections, transcript, focus,
     if (id) parts.push(id);
     const cw = cadenceWorldBlock(cadenceCtx);
     if (cw) parts.push(cw);
-    if (String(premise ?? '').trim()) parts.push(`ORIGINAL CONCEPT (still true unless the story changed it):\n${maskMacros(premise)}`);
+    if (String(premise ?? '').trim()) parts.push(premiseBlock(premise, roleLocked(charCard)));
+    if (String(notes ?? '').trim()) parts.push(`AUTHOR'S NOTES:\n${maskMacros(notes)}`);
     const nib = nameInfoBlock(nameInfo);
-    if (nib) parts.push(`${nib} Keep the name's meaning and gimmick.`);
+    if (nib) parts.push(`${nib} Preserve the name's established details.`);
     parts.push(`SEED PERSONA (the player kept it sparse on purpose, to stay free while the story found its shape):\n${maskMacros(draft)}`);
     const cc = charBlock(charCard, premise, cadenceCtx);
     if (cc) parts.push(`${cc}\n(Background: keep [[user]] consistent with this world and role.)`);
     if (story) parts.push(`THE STORY SO FAR (most recent part, oldest first; [[user]]'s lines are the player's own):\n${maskMacros(story)}`);
     parts.push(f
         ? `WHAT HAS GROWN (the author's own words; this is where the new detail goes):\n${maskMacros(f)}`
-        : 'WHAT HAS GROWN: not named by the author. Find the one or two threads the story has developed most around [[user]] that the seed does not cover yet (a bond, a power, a past coming to light, a role taken on, a goal, a wound, a new way of acting) and grow those.');
+        : 'WHAT HAS GROWN: not named by the author. Expand a thread only if the player established it and the seed leaves it sparse.');
 
     parts.push(
         'Write the NEXT STAGE of this persona: the same person, same name, now more detailed where the story has given them a direction. It will be saved as a separate persona next to the seed, so write a complete sheet, not a patch.\n'
-        + '- Keep every fact of the seed that the story has not changed, and keep the seed\'s voice. Where the story changed a fact, the story wins.\n'
+        + '- Keep every fact of the seed that the story has not changed, and keep the seed\'s voice. Update facts only where the player clearly establishes a change and it respects the author’s constraints.\n'
         + '- Put the new detail into WHAT HAS GROWN: most new words go there, spread over the blocks where it shows (what [[user]] wants and fears now, how it shows in their voice and lines, what each side now knows, how turns should be written). Every other block only sharpens to agree with it.\n'
         + '- Grow only from what the story and the author establish: events, choices, the player\'s own lines. Small connecting details that follow from them are fine; invented backstory on threads the story never touched is not. Leave untouched areas as open as the seed left them.\n'
         + `${story ? '- SAMPLES: keep seed lines that still fit; show the grown side with lines in the player\'s real voice, quoting or condensing their own lines from the story where one fits.\n' : ''}`
@@ -613,11 +655,11 @@ export function buildGrowPrompt({ lang, size, name, sections, transcript, focus,
         + `${budgetLine(size)} TITLE and SUMMARY do not count toward it.\n\n`
         + `Output exactly this format and nothing else:\n${blockFormat(keys)}`,
     );
-    return { systemPrompt: systemFor(lang), prompt: parts.join('\n\n'), keys };
+    return { systemPrompt: systemFor(lang, freedom, 'grow'), prompt: parts.join('\n\n'), keys };
 }
 
-/** Lore: move backstory and secrets out of the always-on persona into keyword-triggered entries. */
-export function buildLorePrompt({ lang, size, name, notes, sections, charCard, premise, gender, pronouns, nameInfo, cadenceCtx = null }) {
+/** Lore: expand supported detail in optional keyword-triggered entries. */
+export function buildLorePrompt({ freedom, lang, size, name, notes, sections, charCard, premise, gender, pronouns, nameInfo, cadenceCtx = null }) {
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
     const words = { lean: '30-70', standard: '40-90', rich: '50-120' }[size] ?? '30-70';
     const hasPremise = Boolean(String(premise ?? '').trim());
@@ -628,19 +670,19 @@ export function buildLorePrompt({ lang, size, name, notes, sections, charCard, p
     if (cw) parts.push(cw);
     if (hasPremise) parts.push(premiseBlock(premise, roleLocked(charCard)));
     const nib = nameInfoBlock(nameInfo);
-    if (nib) parts.push(`${nib}\nOne entry may tell where the name comes from: who gave it, why, and what it costs [[user]].`);
+    if (nib) parts.push(`${nib}\nOne entry may tell where the name comes from: when its origin is established and useful in play.`);
     parts.push(`AUTHOR'S ROUGH NOTES:\n${notesText(notes, null, premise)}`);
     if (draft) parts.push(`CURRENT PERSONA SHEET (always in the prompt, so do not repeat its content, but every entry must agree with it${hasPremise ? ' and with the PREMISE; if they disagree, the premise wins' : ''}):\n${maskMacros(draft)}`);
     const cc = charBlock(charCard, premise, cadenceCtx);
     if (cc) parts.push(`${cc}\n(Background only: use it to place [[user]] in [[char]]'s world, never as the subject of an entry.)`);
     parts.push(
-        'Create 3-6 lorebook entries that DEEPEN WHO [[user]] IS, holding the material that should NOT sit in the always-on sheet. They surface only when the chat mentions them.\n'
+        'Suggest up to 6 keyword-triggered entries specific to [[user]], only when the material is useful in play and suitable to surface in context. Keep the always-on sheet intact.\n'
         + (hasPremise
-            ? 'Every entry must grow directly out of the PREMISE and the sheet. Cover what that concept implies and the sheet only hints at: its origin and how [[user]] came to be this; its rules, powers, limits and costs; the objects, places, people or bonds tied to it; the secret at its center and what happens if it comes out. An entry that would still make sense for a different persona is wrong; replace it.\n'
-            : 'Draw on what the notes and sheet establish: backstory episodes, secrets, relationships with side characters, places, objects, old wounds. An entry that would make sense for any persona is wrong; replace it.\n')
+            ? 'Every entry must grow directly out of the PREMISE and the sheet. Use established places, objects, people, customs or limits that matter to the concept. An entry that would still make sense for a different persona is wrong; replace it.\n'
+            : 'Draw on what the notes and sheet establish: places, objects, routines or past episodes the author established. An entry that would make sense for any persona is wrong; replace it.\n')
         + `Each entry: a short title; 2-5 trigger keys (words or phrases likely to appear in the chat when this matters, in the chat's language, include name variants); ${words} words of dense content in third person about [[user]]. Build on what the ${hasPremise ? 'premise, ' : ''}notes and sheet establish; add only details that follow from them.\n\n`
         + 'Output exactly this format and nothing else, one header line then the content, for every entry:\n'
-        + '@@ENTRY | Title | key one, key two, key three\n(content)',
+        + '@@ENTRY | Title | key one, key two, key three\n(content)\n\nIf you have no suitable entries, output only @@NONE.',
     );
-    return { systemPrompt: systemFor(lang), prompt: parts.join('\n\n') };
+    return { systemPrompt: systemFor(lang, freedom, 'lore'), prompt: parts.join('\n\n') };
 }

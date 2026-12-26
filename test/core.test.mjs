@@ -2,12 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     SECTION_KEYS, emptySections, resolveLang, maskMacros, unmaskMacros, fixThaiNameSpacing,
-    parseTagged, parseLore, splitKeys, assemblePersona, parsePersona, applyPatch, changedKeys,
+    parseTagged, parseLore, parseLoreReply, planLayerUpdate, splitKeys, assemblePersona, parsePersona, applyPatch, changedKeys,
     buildTranscript, styleStats, loreBookName, loreEntryFields, estimateTokens,
     FREEDOM_LEVELS, freedomKey, SIZES, sizeKey, sizeSpec, capLines, fitLayer, newerVersion, parseIdeas, mergeIdeas, ideaSplit, LABELS,
     parseNameLines, mergeNames, worldNameList, NAMES_PER_BATCH, extractUserRole, scriptOf, namingScript, keepNamesInScript, worldNamesInScript,
 } from '../core.js';
-import { buildWeavePrompt, buildMinePrompt, buildEvolvePrompt, buildLorePrompt, buildCondensePrompt, blockSpecs, buildIdeasPrompt, genderRule, buildNamesPrompt, buildNameMeaningPrompt, buildNameGimmickPrompt } from '../prompts.js';
+import { buildWeavePrompt, buildGrowPrompt, buildMinePrompt, buildEvolvePrompt, buildLorePrompt, buildCondensePrompt, blockSpecs, buildIdeasPrompt, genderRule, buildNamesPrompt, buildNameMeaningPrompt, buildNameGimmickPrompt } from '../prompts.js';
 import { STRINGS, fmt, resolveUiLang } from '../i18n.js';
 
 test('i18n: every language has exactly the same keys, none empty, same placeholders', () => {
@@ -387,7 +387,7 @@ test('premise leads the weave prompt and outranks the old draft and the opening 
     const iPremise = w.prompt.indexOf('PREMISE');
     assert.ok(iPremise > 0 && iPremise < w.prompt.indexOf('CURRENT DRAFT') && iPremise < w.prompt.indexOf('OPENING SCENE'));
     assert.ok(w.prompt.includes('Bound to [[char]]\'s lamp'));
-    assert.ok(w.prompt.includes('anything that contradicts or ignores the premise is outdated'));
+    assert.ok(w.prompt.includes('replace outdated details that conflict with the premise; preserve other facts'));
     assert.ok(w.prompt.includes('the PREMISE decides who [[user]] really is'));
     assert.ok(!w.prompt.includes('the persona must fit it and must not contradict it'));
     assert.ok(w.prompt.includes('(none beyond the premise)'));
@@ -819,3 +819,103 @@ test('v0.10.0 cadenceWorldBlock, world-card ASYMMETRY, world-legal WILD ideas, a
     assert.ok(!/\{\{\s*(user|char)\s*\}\}/i.test(grow.prompt));
 });
 
+
+test('A03: every prompt builder gets the selected freedom level, independent of the sheet size', () => {
+    const builders = [
+        buildWeavePrompt, buildIdeasPrompt, buildNamesPrompt, buildNameMeaningPrompt,
+        buildNameGimmickPrompt, buildCondensePrompt, buildMinePrompt, buildEvolvePrompt,
+        buildGrowPrompt, buildLorePrompt,
+    ];
+    const charCard = { name: 'Iris', text: 'Historical court' };
+    const stats = styleStats([{ is_user: true, mes: 'I can pay tomorrow.' }]);
+    const sections = { core: 'คุณหนูตกอับ สุภาพ ไม่ชอบพึ่งใคร' };
+    for (const freedom of [...FREEDOM_LEVELS, 'invalid']) {
+        for (const size of Object.keys(SIZES)) {
+            const input = { lang: 'th', size, freedom, name: 'Mira', sections, stats, charCard };
+            const label = freedomKey(freedom).toUpperCase();
+            for (const build of builders) {
+                assert.ok(build(input).systemPrompt.includes(`CREATIVE FREEDOM (${label}`), build.name);
+            }
+            const { systemPrompt, prompt } = buildWeavePrompt(input);
+            assert.match(prompt, new RegExp(`under about ${SIZES[size].tokens} tokens`));
+            assert.ok(prompt.includes(`TENSION: at most ${SIZES[size].lines.tension} lines (zero is fine)`));
+            assert.ok(prompt.includes(`ASYMMETRY: at most ${SIZES[size].lines.asymmetry} lines (zero is fine)`));
+            if (freedom === 'open') assert.match(systemPrompt, /Leave unstated deep causes, backstory, relationships/);
+            assert.doesNotMatch(prompt, /private secret|secret worth discovering|marry|wedding/i);
+        }
+    }
+});
+
+test('A04: Open keeps author facts, the locked role and the narrator’s setting', async () => {
+    const { extractConstantLore } = await import('../core.js');
+    const constantLore = extractConstantLore([
+        { comment: 'GM-only plans', constant: true, content: 'PRIVATE_DOCK_PLOT' },
+        { comment: 'Town records', constant: true, content: 'Guild members handwrite their records.' },
+    ]);
+    const charCard = {
+        name: 'Narrator', text: 'An eighteenth-century port with no magic.',
+        role: '{{user}} is the guild’s apprentice.', roleLocked: true, constantLore,
+    };
+    const input = { lang: 'th', name: 'Mira', premise: 'ผู้รักษาบัญชี', notes: 'เคยหมั้นแล้ว', charCard, freedom: 'open' };
+    const { systemPrompt, prompt } = buildWeavePrompt(input);
+    assert.match(prompt, /เคยหมั้นแล้ว/);
+    assert.match(prompt, /FIXED BY THE CARD/);
+    assert.match(prompt, /eighteenth-century port with no magic/);
+    assert.match(prompt, /Guild members handwrite their records/);
+    assert.match(prompt.split('ASYMMETRY:')[1].split('RULES:')[0], /society, factions, or peers/);
+    assert.doesNotMatch(prompt, /PRIVATE_DOCK_PLOT|\{\{user\}\}/);
+    assert.match(systemPrompt, /Preserve the author's facts, identity, relationships and deliberate gaps/);
+    assert.match(systemPrompt, /return only <<CONFLICT>>/);
+    assert.match(buildWeavePrompt({ ...input, charCard: { ...charCard, roleLocked: false } }).prompt, /DEFAULT ROLE/);
+});
+
+test('A05: a scoped rewrite ignores other blocks and preserves empty or overflowing existing layers', () => {
+    const base = {
+        ...emptySections(),
+        voice: 'A familiar voice.',
+        asymmetry: 'Only {{user}} knows the meeting time.',
+        tension: 'First known fact.\nA second known fact.',
+    };
+    const scoped = buildWeavePrompt({ lang: 'en', sections: base, keys: ['voice'], freedom: 'open' });
+    assert.doesNotMatch(scoped.prompt, /<<TENSION>>|<<ASYMMETRY>>/);
+    const reply = [
+        '<<VOICE>>Calls [[char]] by title.<</VOICE>>',
+        '<<ASYMMETRY>><</ASYMMETRY>>',
+        '<<TENSION>>New line.\nFirst known fact.\nSecond known fact.<</TENSION>>',
+    ].join('\n');
+    const voice = planLayerUpdate(base, parseTagged(reply, ['voice']), ['voice'], 'lean');
+    const voicePatch = { voice: unmaskMacros(voice.patch.voice) };
+    assert.deepEqual(applyPatch(base, voicePatch), { ...base, voice: 'Calls {{char}} by title.' });
+    const optional = parseTagged(reply, ['asymmetry', 'tension'], { includeEmpty: true });
+    assert.equal(optional.asymmetry, '');
+    const result = planLayerUpdate(base, optional, ['asymmetry', 'tension'], 'lean');
+    assert.deepEqual(result, { patch: {}, kept: ['tension'] });
+    assert.deepEqual(applyPatch(base, result.patch), base);
+    assert.equal(planLayerUpdate({}, optional, ['tension'], 'lean').patch.tension, 'New line.\nFirst known fact.');
+});
+
+test('A06: condensation uses ceilings, style examples do not establish facts and Lore can decline', () => {
+    const input = {
+        lang: 'th', size: 'lean', freedom: 'open', name: 'Mira',
+        sections: { tension: 'นางคิดว่าเขาอาจเชื่อใจนาง', samples: '(angry) พอ', rules: 'จบด้วยคำถาม' },
+        stats: styleStats([{ is_user: true, mes: 'พรุ่งนี้ค่อยคุย' }]),
+        transcript: 'พรุ่งนี้ค่อยคุย',
+    };
+    const condense = buildCondensePrompt(input);
+    assert.match(condense.prompt, /นางคิดว่าเขาอาจเชื่อใจนาง/);
+    assert.match(condense.systemPrompt, /Preserve hedges and who holds each viewpoint/);
+    assert.doesNotMatch(condense.prompt, /exactly \d+ lines/);
+    assert.match(condense.prompt, /SAMPLES: at most 3 lines/);
+    assert.match(buildGrowPrompt(input).prompt, /RULES: at most 3 short imperative lines/);
+    assert.match(buildMinePrompt(input).systemPrompt, /Sample lines illustrate voice and establish no events/);
+    assert.match(buildNameMeaningPrompt(input).systemPrompt, /a name alone establishes no fate, power, curse or hidden tie/);
+    const lore = buildLorePrompt(input);
+    assert.match(lore.prompt, /Suggest up to 6/);
+    assert.match(lore.prompt, /output only @@NONE/);
+    assert.deepEqual(parseLoreReply(' \`\`\`text\r\n@@NONE\r\n\`\`\` '), { kind: 'none' });
+    assert.deepEqual(parseLoreReply('unreadable reply'), { kind: 'invalid' });
+    assert.deepEqual(parseLoreReply('@@NONE\n@@ENTRY | Guild | ledger\nThey copy ledgers.'), { kind: 'invalid' });
+    assert.deepEqual(parseLoreReply('@@ENTRY | Guild | ledger\nThey copy ledgers.'), {
+        kind: 'entries', entries: [{ title: 'Guild', keys: ['ledger'], content: 'They copy ledgers.' }],
+    });
+});

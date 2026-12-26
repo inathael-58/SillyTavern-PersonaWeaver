@@ -73,6 +73,27 @@ export function fitLayer(key, text, size) {
     return max ? capLines(text, max) : String(text ?? '').trim();
 }
 
+/**
+ * Apply the line cap to new layers. For existing layers, keep the whole original if
+ * capping would discard any proposed lines: we cannot tell which ones carry old facts.
+ */
+export function planLayerUpdate(base, proposed, keys, size) {
+    const patch = {};
+    const kept = [];
+    for (const key of keys) {
+        const text = String(proposed[key] ?? '').trim();
+        if (!text) continue;
+        const fitted = fitLayer(key, text, size);
+        const lineCap = sizeSpec(size).lines[key];
+        if (String(base[key] ?? '').trim() && lineCap && fitted !== capLines(text, 0)) {
+            kept.push(key);
+        } else {
+            patch[key] = fitted;
+        }
+    }
+    return { patch, kept };
+}
+
 /** True when version string a is newer than b (1.10.0 > 1.9.3). */
 export function newerVersion(a, b) {
     const pa = String(a ?? '').split('.').map(n => parseInt(n, 10) || 0);
@@ -170,7 +191,7 @@ function cleanBlock(text) {
  * Parse `<<KEY>> ... <</KEY>>` blocks. Closing tags are optional; a block ends at
  * the next marker of any kind. Unknown keys and any chatter outside blocks are ignored.
  */
-export function parseTagged(raw, keys = SECTION_KEYS) {
+export function parseTagged(raw, keys = SECTION_KEYS, { includeEmpty = false } = {}) {
     const text = stripFences(raw);
     const wanted = new Map(keys.map(k => [k.toUpperCase(), k]));
     const re = /<<\s*(\/?)\s*([A-Za-z_]+)\s*>>/g;
@@ -187,7 +208,9 @@ export function parseTagged(raw, keys = SECTION_KEYS) {
         if (!key) continue;
         const next = marks[i + 1];
         const body = cleanBlock(text.slice(mark.end, next ? next.start : text.length));
-        if (body) out[key] = body;
+        if (body || (includeEmpty && !Object.hasOwn(out, key) && next?.close && next.name === mark.name)) {
+            out[key] = body;
+        }
     }
     return out;
 }
@@ -224,6 +247,15 @@ export function parseLore(raw) {
     return entries
         .map(e => ({ title: e.title || 'Entry', keys: e.keys, content: e.content.join('\n').trim() }))
         .filter(e => e.content && e.keys.length);
+}
+
+/** Distinguish an explicit no-op from an unreadable or mixed Lore response. */
+export function parseLoreReply(raw) {
+    const text = stripFences(raw).trim();
+    if (/^@@NONE$/i.test(text)) return { kind: 'none' };
+    if (/^\s*@@NONE\b/im.test(text)) return { kind: 'invalid' };
+    const entries = parseLore(text);
+    return entries.length ? { kind: 'entries', entries } : { kind: 'invalid' };
 }
 
 export const IDEA_KINDS = ['fit', 'wild'];

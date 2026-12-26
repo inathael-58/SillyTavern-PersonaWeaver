@@ -1,7 +1,7 @@
 // Persona Weaver — SillyTavern extension.
 // Turns a rough persona into a layered one (inner conflict, voice samples, asymmetric knowledge,
 // turn-writing rules), mines your real chat style, evolves the persona after an arc (or grows a
-// sparse one into a new, more detailed persona with the same name), and can move backstory/secrets
+// sparse one into a new, more detailed persona with the same name), and can add extra details
 // into a keyword-triggered lorebook.
 
 import {
@@ -52,8 +52,6 @@ const DIAG = createDiagnostics({
     state: () => `uiLang=${settings().uiLang} lang=${settings().lang}`,
 });
 const DRAFT_KEY = 'persona_weaver_draft';
-// PW-11B enables the control once all prompt builders respect the selected level.
-const FREEDOM_ENABLED = false;
 
 const DEFAULTS = Object.freeze({
     uiLang: 'auto',
@@ -306,9 +304,13 @@ function activeNameInfo() {
     return String(ni.meaning ?? '').trim() || String(ni.gimmick ?? '').trim() ? ni : null;
 }
 
-/** Premise, gender, pronouns and the name's meaning, passed to every prompt builder. */
+/** Author constraints and approved name details shared by prompt builders. */
 function identity() {
-    return { premise: state.premise, gender: state.gender, pronouns: state.pronouns, nameInfo: activeNameInfo() };
+    const nameInfo = activeNameInfo();
+    return {
+        premise: state.premise, gender: state.gender, pronouns: state.pronouns,
+        freedom: state.freedom, nameInfo: nameInfo?.pending ? null : nameInfo,
+    };
 }
 
 function hasSections(sections = state.sections) {
@@ -382,6 +384,7 @@ async function callModel(p, responseLength, task) {
                 noProfiles: t.errNoProfiles,
             }, { noThinking: thinkingOff(src) });
             state.lastRaw = raw;
+            if (/<<\s*CONFLICT\s*>>/i.test(raw)) throw new Error(t.errPremiseConflict);
             return raw;
         } catch (err) {
             // A thinking model used the whole budget on its reasoning. Remember that this source
@@ -422,9 +425,24 @@ function budgetFor(src, base) {
 
 async function askBlocks(p, keys, responseLength, task) {
     const raw = await callModel(p, responseLength, task);
-    const parsed = core.parseTagged(raw, keys);
-    if (!keys.some(k => parsed[k])) throw new Error(ui().errFormat);
+    const parsed = core.parseTagged(raw, keys, { includeEmpty: true });
+    if (!Object.keys(parsed).length) throw new Error(ui().errFormat);
     return parsed;
+}
+
+function layerPatch(base, parsed, keys, size) {
+    const { patch, kept } = core.planLayerUpdate(base, parsed, keys, size);
+    if (kept.length) {
+        const t = ui();
+        toastr.warning(fmt(t.layerOverflow, { layers: kept.map(k => t['sec_' + k]).join(', ') }), t.title);
+    }
+    return Object.fromEntries(Object.entries(patch).map(([key, text]) => [key, tidy(text)]));
+}
+
+function applyLayerPatch(patch) {
+    if (!Object.keys(patch).length) return;
+    pushHistory();
+    state.sections = core.applyPatch(state.sections, patch);
 }
 
 async function run(task) {
@@ -499,8 +517,7 @@ async function weave(keys) {
         let task = keys.length === 1 ? fmt(t.task_regen, { layer: t['sec_' + keys[0]] }) : t.task_weaveAll;
         if (withNames) task += ` + ${fmt(t.task_names, { n: core.NAMES_PER_BATCH, kind: t['nameSource_' + nameSource()] })}`;
         const parsed = await askBlocks(p, withNames ? [...keys, 'names'] : keys, keys.length === 1 ? settings().otherTokens : settings().weaveTokens, task);
-        pushHistory();
-        for (const k of keys) if (parsed[k]) state.sections[k] = tidy(core.fitLayer(k, parsed[k], size));
+        applyLayerPatch(layerPatch(state.sections, parsed, keys, size));
         if (withNames && parsed.names) {
             const all = core.parseNameLines(tidy(parsed.names));
             const names = core.keepNamesInScript(all, nameScript);
@@ -592,13 +609,13 @@ async function explainName() {
         const { charCard, cadenceCtx } = await resolveCharContext();
         const p = prompts.buildNameMeaningPrompt({
             lang: concreteLang(), name, notes: state.notes, sections: state.sections, charCard, cadenceCtx,
-            premise: state.premise, gender: state.gender, pronouns: state.pronouns,
+            ...identity(),
         });
         const raw = await callModel(p, settings().otherTokens, fmt(t.task_nameMeaning, { name }));
         const block = core.parseTagged(raw, ['meaning']).meaning ?? raw;
         const found = core.parseNameLines(tidy(block))[0];
         if (!found || (!found.meaning && !found.hook)) throw new Error(t.errFormat);
-        state.nameInfo = { name, meaning: found.meaning, gimmick: found.hook };
+        state.nameInfo = { name, meaning: found.meaning, gimmick: found.hook, pending: true };
     });
 }
 
@@ -610,16 +627,18 @@ async function applyNameGimmick() {
         if (!ni) throw new Error(t.nameNoMeaning);
         if (!hasSections()) throw new Error(t.nameNeedWeave);
         const size = sizeNow();
+        const { charCard, cadenceCtx } = await resolveCharContext();
         const p = prompts.buildNameGimmickPrompt({
-            lang: concreteLang(), size, name: currentPersonaName(), sections: state.sections, nameInfo: ni,
-            premise: state.premise, gender: state.gender, pronouns: state.pronouns,
+            lang: concreteLang(), size, name: currentPersonaName(), sections: state.sections,
+            charCard, cadenceCtx, notes: state.notes, ...identity(), nameInfo: ni,
         });
-        const parsed = await askBlocks(p, SECTION_KEYS, settings().otherTokens, fmt(t.task_nameGimmick, { name: ni.name }));
-        const patch = {};
-        for (const k of SECTION_KEYS) if (parsed[k]) patch[k] = tidy(core.fitLayer(k, parsed[k], size));
+        const keys = ['core', 'look', 'tension', 'voice', 'samples'];
+        const parsed = await askBlocks(p, keys, settings().otherTokens, fmt(t.task_nameGimmick, { name: ni.name }));
+        const patch = layerPatch(state.sections, parsed, keys, size);
         const changed = core.changedKeys(state.sections, core.applyPatch(state.sections, patch));
-        pushHistory();
-        state.sections = core.applyPatch(state.sections, patch);
+        if (!changed.length) return;
+        applyLayerPatch(patch);
+        state.nameInfo = { ...ni, pending: false };
         toastr.success(fmt(t.nameApplied, { layers: changed.map(k => t['sec_' + k]).join(', ') || '-' }), t.title);
     });
 }
@@ -630,7 +649,7 @@ async function suggestIdeas(more = false) {
         const { charCard: card, cadenceCtx } = await resolveCharContext();
         if (!card) throw new Error(t.ideasNeedChar);
         const avoid = more ? state.ideas.map(i => i.title) : [];
-        const p = prompts.buildIdeasPrompt({ lang: concreteLang(), notes: state.notes, charCard: card, cadenceCtx, mix: ideaMix(), avoid, gender: state.gender, pronouns: state.pronouns });
+        const p = prompts.buildIdeasPrompt({ lang: concreteLang(), notes: state.notes, charCard: card, cadenceCtx, mix: ideaMix(), avoid, ...identity() });
         const task = fmt(more ? t.task_ideasMore : t.task_ideas, { name: card.name, n: p.count, kind: t['ideaMix_' + ideaMix()] });
         const raw = await callModel(p, settings().weaveTokens, task);
         const batch = core.parseIdeas(raw).map(i => ({ kind: i.kind, title: tidy(i.title), text: tidy(i.text), used: false }));
@@ -661,11 +680,14 @@ async function condense() {
             toastr.info(t.condenseNothing, t.title);
             return;
         }
-        const p = prompts.buildCondensePrompt({ lang: concreteLang(), size, name: personaName(), sections: state.sections, ...identity() });
+        const { charCard, cadenceCtx } = await resolveCharContext();
+        const p = prompts.buildCondensePrompt({
+            lang: concreteLang(), size, name: personaName(), sections: state.sections,
+            charCard, cadenceCtx, notes: state.notes, ...identity(),
+        });
         const task = fmt(t.task_condense, { size: t['sizeShort_' + size] });
         const parsed = await askBlocks(p, p.keys, settings().weaveTokens, task);
-        pushHistory();
-        for (const k of p.keys) if (parsed[k]) state.sections[k] = tidy(core.fitLayer(k, parsed[k], size));
+        applyLayerPatch(layerPatch(state.sections, parsed, p.keys, size));
     });
 }
 
@@ -685,10 +707,14 @@ async function generateLore() {
             ...identity(),
         });
         const raw = await callModel(p, settings().otherTokens, t.task_lore);
-        const entries = core.parseLore(raw);
-        if (!entries.length) throw new Error(t.errFormat);
+        const reply = core.parseLoreReply(raw);
+        if (reply.kind === 'none') {
+            toastr.info(t.loreNoProposal, t.title);
+            return;
+        }
+        if (reply.kind === 'invalid') throw new Error(t.errFormat);
         pushHistory();
-        state.lore = entries.map(e => ({
+        state.lore = reply.entries.map(e => ({
             title: tidy(e.title),
             keysText: e.keys.join(', '),
             content: tidy(e.content),
@@ -707,6 +733,7 @@ async function mine() {
             userName: name1,
         });
         const size = sizeNow();
+        const { charCard, cadenceCtx } = await resolveCharContext({ includeGreeting: false });
         const p = prompts.buildMinePrompt({
             lang: concreteLang(),
             size,
@@ -714,13 +741,13 @@ async function mine() {
             transcript,
             stats,
             sections: state.sections,
-            gender: state.gender,
-            pronouns: state.pronouns,
+            charCard, cadenceCtx, ...identity(),
         });
         const keys = ['voice', 'samples', 'rules'];
         const parsed = await askBlocks(p, keys, settings().otherTokens, fmt(t.task_mine, { n: stats.count }));
-        pushHistory();
-        for (const k of keys) if (parsed[k]) state.sections[k] = tidy(core.fitLayer(k, parsed[k], size));
+        const patch = layerPatch(state.sections, parsed, keys, size);
+        if (!Object.keys(patch).length) return;
+        applyLayerPatch(patch);
         state.mode = 'weave';
         toastr.success(fmt(t.mineDone, { n: stats.count }), t.title);
     });
@@ -744,13 +771,16 @@ async function evolve() {
         if (!transcript) throw new Error(t.mineNoChat);
 
         const size = sizeNow();
-        const p = prompts.buildEvolvePrompt({ lang: concreteLang(), size, name: personaName(), sections: base, transcript, gender: state.gender, pronouns: state.pronouns });
+        const { charCard, cadenceCtx } = await resolveCharContext({ includeGreeting: false });
+        const p = prompts.buildEvolvePrompt({
+            lang: concreteLang(), size, name: personaName(), sections: base, transcript,
+            charCard, cadenceCtx, notes: state.notes, ...identity(),
+        });
         const raw = await callModel(p, settings().otherTokens, t.task_evolve);
         const parsed = core.parseTagged(raw, [...SECTION_KEYS, 'summary']);
         if (!SECTION_KEYS.some(k => parsed[k]) && !parsed.summary) throw new Error(t.errFormat);
 
-        const patch = {};
-        for (const k of SECTION_KEYS) if (parsed[k]) patch[k] = tidy(core.fitLayer(k, parsed[k], size));
+        const patch = layerPatch(base, parsed, SECTION_KEYS, size);
         const changed = core.changedKeys(base, core.applyPatch(base, patch));
         state.evolve = {
             base,
@@ -831,18 +861,15 @@ async function grow() {
             // Mid-story, the opening scene is old news; the card still sets the world and the role.
             charCard: card,
             cadenceCtx,
-            premise: state.premise,
-            gender: state.gender,
-            pronouns: state.pronouns,
-            nameInfo: activeNameInfo(),
+            notes: state.notes,
+            ...identity(),
         });
         const task = fmt(t.task_grow, { name: seed.name, size: t['sizeShort_' + size] });
         const raw = await callModel(p, settings().weaveTokens, task);
         const parsed = core.parseTagged(raw, p.keys);
         if (!SECTION_KEYS.some(k => parsed[k])) throw new Error(t.errFormat);
 
-        const grown = { ...seed.sections };
-        for (const k of SECTION_KEYS) if (parsed[k]) grown[k] = tidy(core.fitLayer(k, parsed[k], size));
+        const grown = core.applyPatch(seed.sections, layerPatch(seed.sections, parsed, SECTION_KEYS, size));
         state.grow = {
             seed,
             sections: grown,
@@ -1515,7 +1542,7 @@ function apiBar(dis) {
 <div class="pw-apibar">
   <label class="pw-inline">${esc(t.apiLabel)} ${sourceSelectHtml(`data-field="source" ${dis}`)}</label>
   <label class="pw-inline">${esc(t.sizeLabel)} ${sizeSelectHtml(`data-field="size" ${dis}`)}</label>
-  ${FREEDOM_ENABLED ? freedomSelectHtml(dis) : ''}
+  ${freedomSelectHtml(dis)}
   ${last}
 </div>`;
 }
@@ -1831,6 +1858,7 @@ function onInput(event) {
         const name = currentPersonaName();
         if (!state.nameInfo || state.nameInfo.name !== name) state.nameInfo = { name, meaning: '', gimmick: '' };
         state.nameInfo[field === 'nameMeaning' ? 'meaning' : 'gimmick'] = el.value;
+        state.nameInfo.pending = false;
     }
     else if (field === 'pronouns') state.pronouns = el.value;
     else if (field === 'growFocus') { state.growFocus = el.value; return; }
@@ -1871,13 +1899,16 @@ function onChange(event) {
     else if (field === 'lang') { settings().lang = el.value; saveSettingsDebounced(); }
     else if (field === 'source') { settings().source = el.value; saveSettingsDebounced(); syncSettingsApi(); return; }
     else if (field === 'size') { settings().size = core.sizeKey(el.value); saveSettingsDebounced(); syncSettingsApi(); }
-    else if (field === 'freedom' && FREEDOM_ENABLED && !state.busy) {
+    else if (field === 'freedom' && !state.busy) {
         const level = core.freedomKey(el.value);
         if (state.freedom === level) return;
         state.freedom = level;
         settings().freedom = level;
         saveSettingsDebounced();
         // Pending proposals were created under a different freedom level.
+        state.ideas = state.ideas.filter(idea => idea.used);
+        state.names = [];
+        if (state.nameInfo?.pending) state.nameInfo = null;
         state.evolve = null;
         state.grow = null;
     }
