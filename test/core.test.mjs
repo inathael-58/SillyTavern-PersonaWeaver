@@ -4,7 +4,7 @@ import {
     SECTION_KEYS, emptySections, resolveLang, maskMacros, unmaskMacros, fixThaiNameSpacing,
     parseTagged, parseLore, splitKeys, assemblePersona, parsePersona, applyPatch, changedKeys,
     buildTranscript, styleStats, loreBookName, loreEntryFields, estimateTokens,
-    SIZES, sizeKey, sizeSpec, capLines, fitLayer, newerVersion, parseIdeas, mergeIdeas, ideaSplit, LABELS,
+    FREEDOM_LEVELS, freedomKey, SIZES, sizeKey, sizeSpec, capLines, fitLayer, newerVersion, parseIdeas, mergeIdeas, ideaSplit, LABELS,
     parseNameLines, mergeNames, worldNameList, NAMES_PER_BATCH, extractUserRole, scriptOf, namingScript, keepNamesInScript, worldNamesInScript,
 } from '../core.js';
 import { buildWeavePrompt, buildMinePrompt, buildEvolvePrompt, buildLorePrompt, buildCondensePrompt, blockSpecs, buildIdeasPrompt, genderRule, buildNamesPrompt, buildNameMeaningPrompt, buildNameGimmickPrompt } from '../prompts.js';
@@ -270,6 +270,29 @@ test('condense prompt asks only for the filled blocks and masks macros', () => {
     assert.ok(c.prompt.includes('<<CORE>>') && c.prompt.includes('<<SAMPLES>>') && !c.prompt.includes('<<VOICE>>'));
     assert.ok(!/\{\{\s*(user|char)\s*\}\}/i.test(c.prompt));
     assert.ok(c.prompt.includes(`${SIZES.lean.tokens} tokens`));
+});
+
+test('A01: creative freedom is independent of size and has localized hints', () => {
+    assert.deepEqual(FREEDOM_LEVELS, ['open', 'balanced', 'defined']);
+    for (const level of FREEDOM_LEVELS) {
+        assert.equal(freedomKey(level), level);
+        for (const lang of ['en', 'th']) {
+            assert.ok(STRINGS[lang].freedomLabel);
+            assert.ok(STRINGS[lang]['freedom_' + level]);
+            assert.ok(STRINGS[lang]['freedomHint_' + level]);
+        }
+    }
+    for (const bad of [null, '', 'rich', 'unknown', 'toString', ['open']]) {
+        assert.equal(freedomKey(bad, 'defined'), 'balanced');
+    }
+});
+
+test('A02: only drafts missing a freedom level inherit the saved choice', () => {
+    assert.equal(freedomKey(), 'balanced');
+    assert.equal(freedomKey(undefined, 'open'), 'open');
+    assert.equal(freedomKey(undefined, 'invalid'), 'balanced');
+    assert.equal(freedomKey('defined', 'open'), 'defined');
+    assert.equal(freedomKey('balanced', 'defined'), 'balanced');
 });
 
 test('manifest and index.js agree on the version', async () => {
