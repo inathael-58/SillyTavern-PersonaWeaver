@@ -8,6 +8,7 @@ import {
     ThinkingOnly,
     send,
 } from '../api.js';
+import { buildWeavePrompt } from '../prompts.js';
 
 const MSG = {
     timeout: n => `timeout ${n}`,
@@ -23,17 +24,7 @@ const MSG_TH = {
     noProfiles: 'ไม่มีโปรไฟล์',
 };
 
-const WEAVE_PROMPT = [
-    'Write all of these blocks.',
-    'Output exactly this format and nothing else:',
-    '<<CORE>>\n(core)\n<</CORE>>',
-    '<<LOOK>>\n(look)\n<</LOOK>>',
-    '<<TENSION>>\n(tension)\n<</TENSION>>',
-    '<<VOICE>>\n(voice)\n<</VOICE>>',
-    '<<SAMPLES>>\n(samples)\n<</SAMPLES>>',
-    '<<ASYMMETRY>>\n(asymmetry)\n<</ASYMMETRY>>',
-    '<<RULES>>\n(rules)\n<</RULES>>',
-].join('\n');
+const WEAVE_PROMPT = buildWeavePrompt({ lang: 'en', notes: 'A guild apprentice.' }).prompt;
 
 test('isThinkingTruncationError detects Gemini MAX_TOKENS and output_truncated backend errors', () => {
     assert.equal(
@@ -112,10 +103,10 @@ test('detectTruncation catches MAX_TOKENS/length finish reasons and cut-off bloc
     const complete = [
         '<<CORE>>c<</CORE>>',
         '<<LOOK>>l<</LOOK>>',
-        '<<TENSION>>t<</TENSION>>',
+        '<<TENSION>><</TENSION>>',
         '<<VOICE>>v<</VOICE>>',
         '<<SAMPLES>>s<</SAMPLES>>',
-        '<<ASYMMETRY>>a<</ASYMMETRY>>',
+        '<<ASYMMETRY>><</ASYMMETRY>>',
         '<<RULES>>r<</RULES>>',
     ].join('\n');
     assert.equal(detectTruncation(complete, WEAVE_PROMPT, 'STOP').truncated, false);
@@ -134,6 +125,25 @@ test('detectTruncation catches MAX_TOKENS/length finish reasons and cut-off bloc
     const evolvePrompt = 'Output format:\n<<TENSION>>\n(only if changed)\n<</TENSION>>\n<<SUMMARY>>\n(why)\n<</SUMMARY>>';
     assert.equal(detectTruncation('<<SUMMARY>>No change.<</SUMMARY>>', evolvePrompt, '').truncated, false);
     assert.equal(detectTruncation('<<TENSION>>a<</TENSION>>\n<<SUMMARY>>cut off', evolvePrompt, '').truncated, true);
+});
+
+test('detectTruncation distinguishes a complete premise conflict from a truncated one', () => {
+    const conflict = '<<CONFLICT>>The premise contradicts the latest notes.';
+    const complete = conflict + '<</CONFLICT>>';
+    assert.deepEqual(detectTruncation(complete, WEAVE_PROMPT, 'STOP'), {
+        truncated: false, byLimit: false, missing: [], unclosed: '',
+    });
+
+    const unfinished = detectTruncation(conflict, WEAVE_PROMPT);
+    assert.equal(unfinished.truncated, true);
+    assert.equal(unfinished.byLimit, false);
+    assert.equal(unfinished.unclosed, 'CONFLICT');
+    assert.equal(detectTruncation(conflict).unclosed, 'CONFLICT');
+
+    const limited = detectTruncation(complete, WEAVE_PROMPT, 'MAX_TOKENS');
+    assert.equal(limited.truncated, true);
+    assert.equal(limited.byLimit, true);
+    assert.equal(limited.unclosed, '');
 });
 
 test('api.send passes reasoning_effort: low for Gemini profiles and warns via toastr when output is truncated', async () => {

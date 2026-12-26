@@ -430,11 +430,14 @@ async function askBlocks(p, keys, responseLength, task) {
     return parsed;
 }
 
-function layerPatch(base, parsed, keys, size) {
+function layerPatch(base, parsed, keys, size, { notifyEmpty = false } = {}) {
     const { patch, kept } = core.planLayerUpdate(base, parsed, keys, size);
     if (kept.length) {
         const t = ui();
         toastr.warning(fmt(t.layerOverflow, { layers: kept.map(k => t['sec_' + k]).join(', ') }), t.title);
+    } else if (notifyEmpty && !Object.keys(patch).length) {
+        const t = ui();
+        toastr.info(t.layerNoProposal, t.title);
     }
     return Object.fromEntries(Object.entries(patch).map(([key, text]) => [key, tidy(text)]));
 }
@@ -517,7 +520,7 @@ async function weave(keys) {
         let task = keys.length === 1 ? fmt(t.task_regen, { layer: t['sec_' + keys[0]] }) : t.task_weaveAll;
         if (withNames) task += ` + ${fmt(t.task_names, { n: core.NAMES_PER_BATCH, kind: t['nameSource_' + nameSource()] })}`;
         const parsed = await askBlocks(p, withNames ? [...keys, 'names'] : keys, keys.length === 1 ? settings().otherTokens : settings().weaveTokens, task);
-        applyLayerPatch(layerPatch(state.sections, parsed, keys, size));
+        applyLayerPatch(layerPatch(state.sections, parsed, keys, size, { notifyEmpty: true }));
         if (withNames && parsed.names) {
             const all = core.parseNameLines(tidy(parsed.names));
             const names = core.keepNamesInScript(all, nameScript);
@@ -634,7 +637,7 @@ async function applyNameGimmick() {
         });
         const keys = ['core', 'look', 'tension', 'voice', 'samples'];
         const parsed = await askBlocks(p, keys, settings().otherTokens, fmt(t.task_nameGimmick, { name: ni.name }));
-        const patch = layerPatch(state.sections, parsed, keys, size);
+        const patch = layerPatch(state.sections, parsed, keys, size, { notifyEmpty: true });
         const changed = core.changedKeys(state.sections, core.applyPatch(state.sections, patch));
         if (!changed.length) return;
         applyLayerPatch(patch);
@@ -687,7 +690,7 @@ async function condense() {
         });
         const task = fmt(t.task_condense, { size: t['sizeShort_' + size] });
         const parsed = await askBlocks(p, p.keys, settings().weaveTokens, task);
-        applyLayerPatch(layerPatch(state.sections, parsed, p.keys, size));
+        applyLayerPatch(layerPatch(state.sections, parsed, p.keys, size, { notifyEmpty: true }));
     });
 }
 
@@ -745,7 +748,7 @@ async function mine() {
         });
         const keys = ['voice', 'samples', 'rules'];
         const parsed = await askBlocks(p, keys, settings().otherTokens, fmt(t.task_mine, { n: stats.count }));
-        const patch = layerPatch(state.sections, parsed, keys, size);
+        const patch = layerPatch(state.sections, parsed, keys, size, { notifyEmpty: true });
         if (!Object.keys(patch).length) return;
         applyLayerPatch(patch);
         state.mode = 'weave';
@@ -1257,6 +1260,7 @@ function meaningCard(dis) {
     <textarea class="text_pole" rows="2" data-field="nameGimmick" ${dis}>${esc(ni.gimmick)}</textarea>
   </label>
   <div class="pw-row">
+    ${ni.pending ? `<button type="button" class="menu_button pw-mini" data-act="approveName" ${dis}>${esc(t.nameApprove)}</button>` : ''}
     <button class="menu_button" data-act="applyGimmick" ${dis} ${hasSections() ? '' : 'disabled'}><i class="fa-solid fa-feather-pointed"></i> ${esc(t.nameApply)}</button>
     <button class="menu_button pw-mini" data-act="explainName" ${dis} title="${esc(t.nameExplainAgain)}"><i class="fa-solid fa-rotate"></i></button>
   </div>
@@ -1817,6 +1821,13 @@ function onClick(event) {
         case 'names': suggestNames(state.names.length > 0); return;
         case 'pickName': pickName(Number(arg)); render(); return;
         case 'explainName': explainName(); return;
+        case 'approveName': {
+            const ni = activeNameInfo();
+            if (!ni?.pending || state.busy) return;
+            ni.pending = false;
+            refreshMeaningCard();
+            return;
+        }
         case 'applyGimmick': applyNameGimmick(); return;
         case 'premiseClear':
             state.premise = '';
@@ -1858,7 +1869,10 @@ function onInput(event) {
         const name = currentPersonaName();
         if (!state.nameInfo || state.nameInfo.name !== name) state.nameInfo = { name, meaning: '', gimmick: '' };
         state.nameInfo[field === 'nameMeaning' ? 'meaning' : 'gimmick'] = el.value;
-        state.nameInfo.pending = false;
+        if (state.nameInfo.pending) {
+            state.nameInfo.pending = false;
+            el.closest('.pw-meaning')?.querySelector('[data-act="approveName"]')?.remove();
+        }
     }
     else if (field === 'pronouns') state.pronouns = el.value;
     else if (field === 'growFocus') { state.growFocus = el.value; return; }

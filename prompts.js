@@ -307,7 +307,8 @@ export function buildWeavePrompt({ freedom, keys = SECTION_KEYS, lang, size, nam
         + `${nib && (keys.includes('core') || keys.length > 1) ? `${NAME_IN_SHEET}\n` : ''}`
         + `${withNames ? `${namesSpec({ source: nameSource, hasWorld: Boolean(wb), script: nameScript, example: charCard?.name, cadenceCtx })} The NAMES block does not count toward the size budget.\n` : ''}`
         + `\n${budgetLine(size)}\n\n`
-        + `Output exactly this format and nothing else. Use an empty tag pair for any requested layer with no supported proposal:\n${blockFormat(outKeys)}`,
+        + 'Use an empty tag pair for any requested layer with no supported proposal.\n\n'
+        + `Output exactly this format and nothing else:\n${blockFormat(outKeys)}`,
     );
 
     return { systemPrompt: systemFor(lang, freedom, 'weave'), prompt: parts.join('\n\n') };
@@ -541,7 +542,11 @@ export function buildIdeasPrompt({ freedom, lang, notes, charCard, mix = 'mix', 
 export function buildCondensePrompt({ freedom, lang, size, name, sections, premise, gender, pronouns, nameInfo, notes, charCard, cadenceCtx }) {
     const keys = SECTION_KEYS.filter(k => String(sections?.[k] ?? '').trim());
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
-    const specs = blockSpecs(size, { worldCard: isWorldCard(charCard, cadenceCtx), task: 'condense' });
+    const specs = blockSpecs(size, {
+        worldCard: isWorldCard(charCard, cadenceCtx),
+        writingStyle: cadenceCtx?.toggles?.writingStyle,
+        task: 'condense',
+    });
     const prompt = [
         `PERSONA NAME: ${maskMacros(name || '(unnamed)')}`,
         identityBlock(gender, pronouns, lang),

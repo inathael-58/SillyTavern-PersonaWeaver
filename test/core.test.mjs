@@ -272,6 +272,14 @@ test('condense prompt asks only for the filled blocks and masks macros', () => {
     assert.ok(c.prompt.includes(`${SIZES.lean.tokens} tokens`));
 });
 
+test('condense carries the Cadence writing style into the VOICE instructions', () => {
+    const { prompt } = buildCondensePrompt({
+        lang: 'en', size: 'lean', name: 'Kai', sections: { voice: 'Speaks formally.' },
+        cadenceCtx: { toggles: { writingStyle: 'court' } },
+    });
+    assert.match(prompt, /^VOICE: .*court: polite courtly intrigue/m);
+});
+
 test('A01: creative freedom is independent of size and has localized hints', () => {
     assert.deepEqual(FREEDOM_LEVELS, ['open', 'balanced', 'defined']);
     for (const level of FREEDOM_LEVELS) {
