@@ -95,6 +95,8 @@ Weaver compares the version it is running with the one installed on the server (
 
 ## Development
 
+See the [development roadmap](ROADMAP.md) for proposed 0.11 and 0.12 work, implementation specs, and acceptance tests (in Thai).
+
 Pure logic is in `core.js`, `prompts.js` and `i18n.js` and has no SillyTavern imports. `api.js` sends one request to the chosen API. When you bump the version, change it in both `manifest.json` and `VERSION` in `index.js` (a test checks they match), and add any new file to `FILES` in `index.js`.
 
 ```
