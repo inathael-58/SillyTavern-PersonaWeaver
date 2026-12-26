@@ -171,6 +171,7 @@ export function detectTruncation(text, prompt = '', finishReason = '') {
     const re = /<<\s*(\/?)\s*([A-Za-z_]+)\s*>>/g;
     const opened = new Set();
     let hasAnyClose = false;
+    let conflictUnclosed = false;
     let lastMark = null;
     let m;
     while ((m = re.exec(src))) {
@@ -178,15 +179,19 @@ export function detectTruncation(text, prompt = '', finishReason = '') {
         const name = m[2].toUpperCase();
         if (close) hasAnyClose = true;
         else opened.add(name);
+        if (name === 'CONFLICT') conflictUnclosed = !close;
         lastMark = { close, name };
     }
     const expected = expectedPromptTags(prompt);
-    const missing = expected.length && opened.size
+    let missing = expected.length && opened.size
         ? expected.filter(k => !opened.has(k))
         : [];
-    const unclosed = lastMark && !lastMark.close && (hasAnyClose || missing.length > 0 || byLimit)
+    const trailingUnclosed = lastMark && !lastMark.close && (hasAnyClose || missing.length > 0 || byLimit)
         ? lastMark.name
         : '';
+    const unclosed = conflictUnclosed ? 'CONFLICT' : trailingUnclosed;
+    // A complete premise conflict replaces the requested answer blocks.
+    if (opened.has('CONFLICT') && !byLimit && !unclosed) missing = [];
     const truncated = byLimit || missing.length > 0 || Boolean(unclosed);
     return { truncated, byLimit, missing, unclosed };
 }
