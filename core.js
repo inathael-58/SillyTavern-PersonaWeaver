@@ -38,6 +38,14 @@ export const SIZES = {
     rich: { tokens: 760, lookWords: 70, coreWords: 105, voiceWords: 65, lineWords: 24, lines: { tension: 4, samples: 5, asymmetry: 4, rules: 5 } },
 };
 
+export const FREEDOM_LEVELS = Object.freeze(['open', 'balanced', 'defined']);
+
+// An older draft has no choice of its own. Invalid stored values always fall back to Balanced.
+export function freedomKey(value, savedDefault = 'balanced') {
+    const choice = value === undefined ? savedDefault : value;
+    return FREEDOM_LEVELS.includes(choice) ? choice : 'balanced';
+}
+
 export function sizeKey(size) {
     return Object.hasOwn(SIZES, size) ? size : 'lean';
 }

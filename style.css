@@ -341,6 +341,12 @@
     text-overflow: ellipsis;
 }
 
+#pw_overlay .pw-freedom-hint {
+    flex-basis: 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
 #pw_overlay .pw-last {
     opacity: 0.6;
     font-size: 0.8em;
@@ -974,6 +980,11 @@
         height: 100%;
         border-radius: 0;
         border: none;
+    }
+
+    #pw_overlay .pw-apibar .pw-freedom {
+        flex-basis: 100%;
+        flex-wrap: wrap;
     }
 
     #pw_overlay .pw-diff-cols {

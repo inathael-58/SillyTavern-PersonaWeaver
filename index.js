@@ -52,6 +52,8 @@ const DIAG = createDiagnostics({
     state: () => `uiLang=${settings().uiLang} lang=${settings().lang}`,
 });
 const DRAFT_KEY = 'persona_weaver_draft';
+// PW-11B enables the control once all prompt builders respect the selected level.
+const FREEDOM_ENABLED = false;
 
 const DEFAULTS = Object.freeze({
     uiLang: 'auto',
@@ -62,6 +64,7 @@ const DEFAULTS = Object.freeze({
     otherTokens: 1000,
     messages: 40,
     size: 'lean',
+    freedom: 'balanced',
     ideaMix: 'mix',
     nameSource: 'mix',
     namesWithWeave: true,
@@ -98,6 +101,7 @@ const state = {
     lore: [],
     selectAfter: true,
     msgCount: DEFAULTS.messages,
+    freedom: DEFAULTS.freedom,
     evolve: null,
     evolveKind: 'adjust', // 'adjust': patch this persona | 'grow': grow it into a new persona with the same name
     growFrom: null, // 'active' | 'draft'; null = the active persona when there is one
@@ -1491,6 +1495,17 @@ function sizeSelectHtml(attrs) {
     return `<select class="text_pole" ${attrs}>${opts}</select>`;
 }
 
+function freedomSelectHtml(dis) {
+    const t = ui();
+    const options = core.FREEDOM_LEVELS.map(level =>
+        `<option value="${level}" ${level === state.freedom ? 'selected' : ''}>${esc(t['freedom_' + level])}</option>`
+    ).join('');
+    return `<label class="pw-inline pw-freedom">${esc(t.freedomLabel)}
+      <select class="text_pole" data-field="freedom" aria-describedby="pw_freedom_hint" ${dis}>${options}</select>
+    </label>
+    <small class="pw-freedom-hint" id="pw_freedom_hint">${esc(t['freedomHint_' + state.freedom])}</small>`;
+}
+
 function apiBar(dis) {
     const t = ui();
     const last = state.lastCall
@@ -1500,6 +1515,7 @@ function apiBar(dis) {
 <div class="pw-apibar">
   <label class="pw-inline">${esc(t.apiLabel)} ${sourceSelectHtml(`data-field="source" ${dis}`)}</label>
   <label class="pw-inline">${esc(t.sizeLabel)} ${sizeSelectHtml(`data-field="size" ${dis}`)}</label>
+  ${FREEDOM_ENABLED ? freedomSelectHtml(dis) : ''}
   ${last}
 </div>`;
 }
@@ -1703,7 +1719,7 @@ function stashDraft() {
     if (!hasWork) return;
     try {
         sessionStorage.setItem(DRAFT_KEY, JSON.stringify({
-            mode: state.mode, target: state.target, name: state.name, notes: state.notes,
+            mode: state.mode, target: state.target, name: state.name, notes: state.notes, freedom: state.freedom,
             premise: state.premise, gender: state.gender, pronouns: state.pronouns, names: state.names, nameInfo: state.nameInfo,
             sections: state.sections, loreOn: state.loreOn, lore: state.lore, charSel: state.charSel, ideas: state.ideas, open: Boolean(document.getElementById('pw_overlay')),
             evolveKind: state.evolveKind, growFocus: state.growFocus, branch: state.branch,
@@ -1720,6 +1736,7 @@ function restoreDraft() {
     if (!draft || typeof draft !== 'object') return false;
     state.mode = ['weave', 'mine', 'evolve'].includes(draft.mode) ? draft.mode : 'weave';
     state.target = draft.target === 'active' ? 'active' : 'new';
+    state.freedom = core.freedomKey(draft.freedom, settings().freedom);
     state.name = String(draft.name ?? '');
     state.notes = String(draft.notes ?? '');
     state.premise = String(draft.premise ?? '');
@@ -1854,6 +1871,16 @@ function onChange(event) {
     else if (field === 'lang') { settings().lang = el.value; saveSettingsDebounced(); }
     else if (field === 'source') { settings().source = el.value; saveSettingsDebounced(); syncSettingsApi(); return; }
     else if (field === 'size') { settings().size = core.sizeKey(el.value); saveSettingsDebounced(); syncSettingsApi(); }
+    else if (field === 'freedom' && FREEDOM_ENABLED && !state.busy) {
+        const level = core.freedomKey(el.value);
+        if (state.freedom === level) return;
+        state.freedom = level;
+        settings().freedom = level;
+        saveSettingsDebounced();
+        // Pending proposals were created under a different freedom level.
+        state.evolve = null;
+        state.grow = null;
+    }
     else if (field === 'loreOn') state.loreOn = el.checked;
     else if (field === 'evolveKind') state.evolveKind = el.value === 'grow' ? 'grow' : 'adjust';
     else if (field === 'growFrom') state.growFrom = el.value === 'draft' ? 'draft' : 'active';
@@ -2034,7 +2061,7 @@ function registerSlashCommand() {
 }
 
 jQuery(() => {
-    settings();
+    state.freedom = core.freedomKey(settings().freedom);
     // สีที่อ่านออกเสมอ: แผงข้อมูลทึบ สีเน้นตัดกับพื้นจริง (ดู theme-palette.js)
     try { installThemePalette({ prefix: 'pw' }); } catch (err) { console.warn('[Persona Weaver] theme palette', err); }
     const restored = restoreDraft();
