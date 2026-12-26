@@ -253,7 +253,7 @@ function inspectEvidenceBlocks(text) {
     // if the required output is present. A partial tag is evidence of a cut.
     if (open || /<<[^<>\r\n]*>?$/.test(text.trimEnd())) return { error: 'truncated', block: open };
     const last = markers.at(-1)?.[2].toLowerCase();
-    if (!hasCloser && last && last !== 'evidence' && !blocks.get(last).trim()) {
+    if (!hasCloser && last && !blocks.get(last).trim()) {
         return { error: 'truncated', block: last };
     }
     if (!blocks.get('summary')?.trim()) {
@@ -277,7 +277,7 @@ function readEvidenceRows(body, byId, hasFocus) {
             return { error: 'malformed-evidence', line };
         }
 
-        const refs = [...new Set(refsField.split(',').map(ref => ref.trim()))];
+        const refs = [...new Set(refsField.split(',').map(ref => ref.trim().toLowerCase()))];
         let playerCount = 0;
         let focus = false;
         for (const ref of refs) {
@@ -336,20 +336,19 @@ export function validateEvidenceReply(raw, {
     const evidence = readEvidenceRows(body.trim(), byId, hasFocus);
     if (evidence.error) return fail(evidence);
     const { claims } = evidence;
-    const parsed = parseTagged(source, [...SECTION_KEYS, 'summary', 'title']);
-    if (!parsed.summary) return fail({ error: 'missing-summary', block: 'summary' });
+    const conflicts = new Set(Array.from(conflictingSections, key => key.trim().toLowerCase()));
 
     const sections = {};
     const patch = {};
     for (const key of SECTION_KEYS) {
         if (!structure.blocks.has(key)) continue;
-        const text = parsed[key] ?? '';
+        const text = structure.blocks.get(key).trim();
         const sectionClaims = claims.filter(claim => claim.section === key);
         let level = null;
         if (sectionClaims.some(claim => claim.level === 'moment')) level = 'moment';
         else if (sectionClaims.some(claim => claim.level === 'pattern')) level = 'pattern';
         else if (sectionClaims.length) level = 'change';
-        const conflicting = conflictingSections.includes(key);
+        const conflicting = conflicts.has(key);
         const acceptable = Boolean(text && level && level !== 'moment' && !conflicting);
         sections[key] = { text, level, acceptable, conflicting, batchEligible: acceptable && level === 'change' };
         if (acceptable) patch[key] = text;
@@ -359,8 +358,8 @@ export function validateEvidenceReply(raw, {
         sections,
         patch,
         claims,
-        summary: parsed.summary,
-        title: parsed.title ?? '',
+        summary: structure.blocks.get('summary').trim(),
+        title: structure.blocks.get('title')?.trim() ?? '',
     };
 }
 

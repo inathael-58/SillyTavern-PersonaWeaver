@@ -263,3 +263,36 @@ test('evidence window clips only content and protects masked and literal macros'
     assert.equal(buildEvidenceWindow([{ mes: '😀!' }], { perMessageChars: 1 }).byId.m1.text, '');
     assert.equal(buildEvidenceWindow([{ mes: 'too long to fit' }], { maxChars: 10 }).text, '');
 });
+
+test('spaced tags preserve validated section, title and summary text', () => {
+    const result = validate('<< TITLE >> Key << /TITLE >><< TENSION >> Loan << / TENSION >>'
+        + '<< EVIDENCE >> tension | change | m2 | key << /EVIDENCE >><< SUMMARY >> Changed << /SUMMARY >>');
+    assert.deepEqual(result.patch, { tension: 'Loan' });
+    assert.equal(result.title, 'Key');
+    assert.equal(result.summary, 'Changed');
+});
+
+test('a final empty evidence opener without closers signals truncation', () => {
+    const result = validate('<<TENSION>>Loan\n<<SUMMARY>>Changed\n<<EVIDENCE>>  ');
+    assertError(result, 'truncated');
+    assert.equal(result.block, 'evidence');
+});
+
+test('refs ignore case before deduplication and still require explicit focus', () => {
+    const raw = proposal + evidence('TENSION | CHANGE | M2, m2, FOCUS | key') + summary;
+    assertError(validate(raw), 'unknown-ref');
+    const result = validate(raw, { hasFocus: true });
+    assert.deepEqual(result.claims[0].refs, ['m2', 'focus']);
+    assert.equal(result.sections.tension.acceptable, true);
+    const repeated = validate(proposal + evidence('tension | pattern | M2,m2 | key') + summary);
+    assert.equal(repeated.sections.tension.level, 'moment');
+});
+
+test('mixed-case conflicts block changes from arrays and sets', () => {
+    const raw = proposal + evidence('tension | change | m2 | key') + summary;
+    for (const conflictingSections of [['TENSION'], new Set(['Tension'])]) {
+        const result = validate(raw, { conflictingSections });
+        assert.equal(result.sections.tension.conflicting, true);
+        assert.deepEqual(result.patch, {});
+    }
+});
