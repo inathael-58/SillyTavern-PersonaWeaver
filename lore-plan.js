@@ -179,12 +179,6 @@ export function copyLoreDraft(entries) {
     return entries.map(entry => ({ ...entry, primary: [...entry.primary], secondary: [...entry.secondary] }));
 }
 
-export function legacySaveEntries(entries) {
-    return entries
-        .map(e => ({ title: e.title.trim(), keys: normalizeKeys(e.primary), content: e.content.trim() }))
-        .filter(e => e.title && e.keys.length && e.content);
-}
-
 export function loreEntryFields(entry, index = 0) {
     return {
         key: [...entry.keys],
@@ -197,7 +191,7 @@ export function loreEntryFields(entry, index = 0) {
 const COMMON_KEYS = new Set(['and', 'the', 'you', 'we', 'they', 'thing', 'person', 'อยู่', 'คน', 'เป็น', 'ที่', 'และ', 'หรือ', 'แล้ว']);
 
 function foldedKey(key) {
-    return key.normalize('NFC').toLowerCase();
+    return String(key ?? '').normalize('NFC').toLowerCase();
 }
 
 export function loreKeyErrors(entry) {
@@ -269,4 +263,187 @@ export function checkLoreKeys(entries, {
             return { errors, warnings };
         }),
     };
+}
+
+/** Prefer an unused name, including names still referenced by a persona or another context. */
+export function nextLoreBookName(base, names) {
+    const occupied = new Set(names.map(foldedKey));
+    if (!occupied.has(foldedKey(base))) return base;
+    let number = 2;
+    while (occupied.has(foldedKey(`${base} ${number}`))) number++;
+    return `${base} ${number}`;
+}
+
+export function chooseLoreDestination({
+    base, linkedBook = '', seedBook = '', names = [], sharedBooks = [], hasChanges = true, sharedChoice,
+}) {
+    const occupied = [...names, ...sharedBooks, ...(linkedBook ? [linkedBook] : []), ...(seedBook ? [seedBook] : [])];
+    if (!hasChanges) return { book: linkedBook || seedBook, source: '', mode: 'keep' };
+
+    if (linkedBook) {
+        const shared = sharedBooks.some(book => foldedKey(book) === foldedKey(linkedBook));
+        if (!shared || sharedChoice === 'update-shared') {
+            return { book: linkedBook, source: linkedBook, mode: 'update' };
+        }
+        return {
+            book: nextLoreBookName(linkedBook, occupied), source: linkedBook, mode: 'copy',
+            requiresChoice: sharedChoice !== 'copy',
+        };
+    }
+
+    const book = nextLoreBookName(base, occupied);
+    return { book, source: seedBook, mode: seedBook ? 'copy' : 'create' };
+}
+
+// SillyTavern World Info and Lore Master use 0 for AND ANY.
+const AND_ANY = 0;
+const LORE_ORDER = { low: 90, normal: 100, high: 110 };
+
+function newLoreFields(entry) {
+    return {
+        comment: entry.title.trim(),
+        content: entry.content.trim(),
+        key: normalizeKeys(entry.primary),
+        keysecondary: normalizeKeys(entry.secondary),
+        selective: entry.logic === 'and_any',
+        selectiveLogic: AND_ANY,
+        order: Object.hasOwn(LORE_ORDER, entry.priority) ? LORE_ORDER[entry.priority] : LORE_ORDER.normal,
+        constant: false,
+        disable: false,
+        probability: 100,
+        excludeRecursion: true,
+        preventRecursion: true,
+    };
+}
+
+function sameLiteralKeys(left, right) {
+    const other = new Set(normalizeKeys(right).map(foldedKey));
+    const keys = normalizeKeys(left).map(foldedKey);
+    return keys.length === other.size && keys.every(key => other.has(key));
+}
+
+function sameProposedFields(entry, fields) {
+    return entry.comment === fields.comment && entry.content === fields.content
+        && sameLiteralKeys(entry.key, fields.key) && sameLiteralKeys(entry.keysecondary, fields.keysecondary)
+        && (!fields.selective || (Boolean(entry.selective) && (entry.selectiveLogic ?? AND_ANY) === fields.selectiveLogic));
+}
+
+function proseTrigrams(text) {
+    const letters = [...foldedKey(String(text ?? '').trim()).replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ')];
+    return new Set(letters.slice(2).map((letter, i) => letters[i] + letters[i + 1] + letter));
+}
+
+function isCandidate(entry, fields, proposedProse) {
+    if (foldedKey(String(entry.comment ?? '').trim()) === foldedKey(fields.comment)) return true;
+    const existingKeys = new Set([...normalizeKeys(entry.key), ...normalizeKeys(entry.keysecondary)].map(foldedKey));
+    if ([...fields.key, ...fields.keysecondary].some(key => existingKeys.has(foldedKey(key)))) return true;
+    if (foldedKey(String(entry.content ?? '').trim()) === foldedKey(fields.content)) return true;
+    if (proposedProse.size < 20) return false;
+    const existingProse = proseTrigrams(entry.content);
+    if (existingProse.size < 20) return false;
+    const overlap = [...proposedProse].filter(token => existingProse.has(token)).length;
+    return 2 * overlap / (proposedProse.size + existingProse.size) >= 0.8;
+}
+
+function keyPatch(oldKeys, proposedKeys, explicitRemovals) {
+    const keyId = key => foldedKey(String(key ?? '').trim());
+    const removals = new Set(normalizeKeys(explicitRemovals).map(keyId));
+    const kept = oldKeys.filter(key => isRegexKey(String(key ?? '').trim()) || !removals.has(keyId(key)));
+    const ids = new Set(kept.map(keyId));
+    // An explicitly removed key stays removed even if it appears in the proposal.
+    const added = proposedKeys.filter(key => !ids.has(keyId(key)) && !removals.has(keyId(key)));
+    return [...kept, ...added];
+}
+
+function approvedPatch(entry, fields, resolution) {
+    const approved = new Set(resolution.fields ?? []);
+    const patch = {};
+    if (approved.has('title')) patch.comment = fields.comment;
+    if (approved.has('content')) patch.content = fields.content;
+    if (approved.has('primary') && entry.key != null && !Array.isArray(entry.key)) return null;
+    if (approved.has('secondary') && entry.keysecondary != null && !Array.isArray(entry.keysecondary)) return null;
+    if (approved.has('primary')) patch.key = keyPatch(entry.key ?? [], fields.key, resolution.removePrimary);
+    if (approved.has('secondary')) patch.keysecondary = keyPatch(entry.keysecondary ?? [], fields.keysecondary, resolution.removeSecondary);
+    if (approved.has('logic')) {
+        patch.selective = fields.selective;
+        if (fields.selective) patch.selectiveLogic = fields.selectiveLogic;
+    }
+    if (approved.has('disabled') && typeof resolution.disabled === 'boolean') patch.disable = resolution.disabled;
+
+    const changed = Object.fromEntries(Object.entries(patch).filter(([name, value]) =>
+        JSON.stringify(entry[name]) !== JSON.stringify(value)));
+    if ('key' in changed || 'keysecondary' in changed || 'selective' in changed || 'selectiveLogic' in changed) {
+        const updated = { ...entry, ...changed };
+        const primary = normalizeKeys(updated.key);
+        const secondary = normalizeKeys(updated.keysecondary);
+        if ('key' in changed && (!primary.length || primary.length > 8)) return null;
+        if ('keysecondary' in changed && secondary.length > 8) return null;
+        if ((approved.has('secondary') || approved.has('logic')) && Boolean(secondary.length) !== Boolean(updated.selective)) return null;
+    }
+    return changed;
+}
+
+function loreDiff(entry, fields) {
+    return Object.entries(fields).map(([field, after]) => {
+        const before = entry?.[field];
+        const diff = { field, before, after };
+        if (field === 'key' || field === 'keysecondary') {
+            const oldKeys = Array.isArray(before) ? before : [];
+            diff.added = after.filter(key => !oldKeys.includes(key));
+            diff.removed = oldKeys.filter(key => !after.includes(key));
+        }
+        return diff;
+    });
+}
+
+/**
+ * Plan from one book snapshot. Resolutions align with selected rows, and an update
+ * names a book, UID and approved fields. Candidate matches alone never authorize updates.
+ */
+export function planLoreMerge(snapshot, selected, resolutions = []) {
+    const originals = Object.entries(snapshot.data?.entries ?? {}).filter(([, entry]) => entry);
+    const entriesByUid = new Map(originals);
+    const uidBook = snapshot.source || snapshot.book;
+    const updatedUids = new Set();
+    const createdTitles = new Set();
+
+    const operations = selected.map((entry, index) => {
+        const resolution = resolutions[index];
+        const row = { index, title: entry.title };
+        if (resolution?.action === 'skip') return { ...row, action: 'skip', reason: 'user' };
+        if (loreKeyErrors(entry).length || !entry.title.trim() || !entry.content.trim()) {
+            return { ...row, action: 'conflict', reason: 'invalid-entry' };
+        }
+        if (snapshot.source && !snapshot.data?.entries) return { ...row, action: 'conflict', reason: 'missing-source' };
+
+        const fields = newLoreFields(entry);
+        const proposedProse = proseTrigrams(fields.content);
+        const matches = originals.filter(([, old]) => isCandidate(old, fields, proposedProse));
+        const candidates = matches.map(([uid, old]) => ({ book: uidBook, uid, title: old.comment ?? '', disabled: Boolean(old.disable) }));
+        const explicitUpdate = resolution?.action === 'update';
+        if (explicitUpdate) {
+            const uid = String(resolution.uid ?? '');
+            const old = entriesByUid.get(uid);
+            if (resolution.book !== uidBook || !old || updatedUids.has(uid)) return { ...row, action: 'conflict', reason: 'invalid-target', candidates };
+            const patch = approvedPatch(old, fields, resolution);
+            if (!patch) return { ...row, action: 'conflict', reason: 'invalid-key-patch', uid, candidates };
+            const disabled = Boolean(old.disable);
+            if (!Object.keys(patch).length) return { ...row, action: 'skip', reason: 'unchanged', uid, disabled };
+            updatedUids.add(uid);
+            return { ...row, action: 'update', uid, disabled, patch, diff: loreDiff(old, patch) };
+        }
+
+        const identical = matches.find(([, old]) => sameProposedFields(old, fields));
+        if (identical) return { ...row, action: 'skip', reason: 'unchanged', uid: identical[0], disabled: Boolean(identical[1].disable) };
+        if (resolution && resolution.action !== 'create') return { ...row, action: 'conflict', reason: 'invalid-resolution', candidates };
+        const titleKey = foldedKey(fields.comment);
+        if (resolution?.action !== 'create' && (candidates.length || createdTitles.has(titleKey))) {
+            return { ...row, action: 'conflict', reason: 'choose-target', candidates };
+        }
+        createdTitles.add(titleKey);
+        return { ...row, action: 'create', fields, diff: loreDiff(null, fields) };
+    });
+
+    // Result arrays and nested fields can be passed to a review UI without sharing the snapshot.
+    return structuredClone({ book: snapshot.book, source: snapshot.source, operations });
 }

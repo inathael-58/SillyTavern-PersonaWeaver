@@ -74,12 +74,13 @@ function loreProposal(entry, i, check, { t, esc, fmt, dis }) {
 }
 
 export function renderLoreStep(options) {
-    const { entries, proposals, loreOn, bookName, seedBook, checks, bookStatus, canCheckBook, t, esc, fmt, dis } = options;
+    const { entries, proposals, loreOn, bookName, seedBook, sharedSource, checks, bookStatus, canCheckBook, t, esc, fmt, dis } = options;
     return `
 <label class="pw-check"><input type="checkbox" data-field="loreOn" ${loreOn ? 'checked' : ''}> ${esc(t.loreToggle)}</label>
 ${loreOn ? `
 <div class="pw-hint">${esc(fmt(t.loreHint, { name: bookName }))}</div>
 ${seedBook ? `<small class="pw-hint">${esc(fmt(t.branchLore, { book: seedBook }))}</small>` : ''}
+${sharedSource ? `<small class="pw-hint">${esc(fmt(t.loreSharedChoiceNeeded, { source: sharedSource, book: bookName }))}</small>` : ''}
 ${languagePicker(options)}
 ${canCheckBook ? `<button class="menu_button" data-act="loreCheckBook" ${dis || (bookStatus === 'loading' ? 'disabled' : '')}>${esc(t.loreCheckBook)}</button>` : ''}
 ${bookStatus ? `<div class="pw-hint" role="status">${esc(t['loreBookCheck_' + bookStatus])}</div>` : ''}
