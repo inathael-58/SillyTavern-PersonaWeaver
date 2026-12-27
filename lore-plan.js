@@ -360,10 +360,12 @@ function approvedPatch(entry, fields, resolution) {
     const patch = {};
     if (approved.has('title')) patch.comment = fields.comment;
     if (approved.has('content')) patch.content = fields.content;
-    if (approved.has('primary') && entry.key != null && !Array.isArray(entry.key)) return null;
-    if (approved.has('secondary') && entry.keysecondary != null && !Array.isArray(entry.keysecondary)) return null;
-    if (approved.has('primary')) patch.key = keyPatch(entry.key ?? [], fields.key, resolution.removePrimary);
-    if (approved.has('secondary')) patch.keysecondary = keyPatch(entry.keysecondary ?? [], fields.keysecondary, resolution.removeSecondary);
+    const editPrimary = approved.has('primary') || resolution.removePrimary?.length;
+    const editSecondary = approved.has('secondary') || resolution.removeSecondary?.length;
+    if (editPrimary && entry.key != null && !Array.isArray(entry.key)) return null;
+    if (editSecondary && entry.keysecondary != null && !Array.isArray(entry.keysecondary)) return null;
+    if (editPrimary) patch.key = keyPatch(entry.key ?? [], approved.has('primary') ? fields.key : [], resolution.removePrimary);
+    if (editSecondary) patch.keysecondary = keyPatch(entry.keysecondary ?? [], approved.has('secondary') ? fields.keysecondary : [], resolution.removeSecondary);
     if (approved.has('logic')) {
         patch.selective = fields.selective;
         if (fields.selective) patch.selectiveLogic = fields.selectiveLogic;
@@ -378,7 +380,7 @@ function approvedPatch(entry, fields, resolution) {
         const secondary = normalizeKeys(updated.keysecondary);
         if ('key' in changed && (!primary.length || primary.length > 8)) return null;
         if ('keysecondary' in changed && secondary.length > 8) return null;
-        if ((approved.has('secondary') || approved.has('logic')) && Boolean(secondary.length) !== Boolean(updated.selective)) return null;
+        if ((editSecondary || approved.has('logic')) && Boolean(secondary.length) !== Boolean(updated.selective)) return null;
     }
     return changed;
 }
