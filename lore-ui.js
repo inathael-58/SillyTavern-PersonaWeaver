@@ -44,6 +44,8 @@ const PLAN_REASON = {
     'missing-source': 'loreReviewStale', 'invalid-resolution': 'lorePlanChooseTarget',
 };
 
+const SECONDARY_LOGIC_LABELS = { 0: 'AND ANY', 1: 'NOT ALL', 2: 'NOT ANY', 3: 'AND ALL' };
+
 export function lorePlanStatusMarkup(row, { t, esc, fmt }) {
     const reason = PLAN_REASON[row.reason];
     const reasonLine = reason ? `<div class="pw-hint">${esc(t[reason])}</div>` : '';
@@ -57,9 +59,11 @@ export function lorePlanStatusMarkup(row, { t, esc, fmt }) {
     const display = (value, field) => {
         if (field === 'disable') return value ? t.lorePlanDisabled : t.lorePlanEnabled;
         if (field === 'selective') return value ? t.loreSecondaryKeys : t.lorePrimaryOnly;
+        if (field === 'selectiveLogic' && Object.hasOwn(SECONDARY_LOGIC_LABELS, value)) return SECONDARY_LOGIC_LABELS[value];
         return String(value ?? '') || t.lorePlanNone;
     };
-    const changes = row.diff.filter(change => change.field !== 'selectiveLogic').map(change => {
+    const changesSelective = row.diff.some(change => change.field === 'selective');
+    const changes = row.diff.filter(change => change.field !== 'selectiveLogic' || !changesSelective).map(change => {
         const { field, before, after, added, removed } = change;
         const detail = added
             ? `<span>${esc(fmt(t.lorePlanKeysAdded, { keys: added.join(', ') || t.lorePlanNone }))}</span>
@@ -101,7 +105,7 @@ function targetControls(i, row, { review, t, esc, fmt, dis }) {
     ];
     const removals = (kind, keys) => Array.isArray(keys) && keys.length ? `
 <div class="pw-hint">${esc(fmt(t.lorePlanExistingKeys, { keys: keys.join(', ') }))}</div>
-${keys.map((key, k) => typeof key === 'string' && !isRegexKey(key.trim())
+${keys.map((key, k) => typeof key === 'string' && key.trim() && !isRegexKey(key.trim())
         ? check(`${base}:${kind}:${k}`, resolution[kind]?.includes(key), fmt(t.lorePlanRemoveKey, { key })) : '').join('')}` : '';
     return `
 <label class="pw-field">${esc(t.lorePlanTarget)}

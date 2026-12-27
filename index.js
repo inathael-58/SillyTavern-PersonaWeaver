@@ -880,7 +880,7 @@ function changeLoreResolution(field, el) {
         } else if (kind === 'removePrimary' || kind === 'removeSecondary') {
             const existing = rows[resolution.uid];
             const key = (kind === 'removePrimary' ? existing.key : existing.keysecondary)?.[Number(value)];
-            if (typeof key !== 'string' || lorePlan.isRegexKey(key.trim())) return;
+            if (typeof key !== 'string' || !key.trim() || lorePlan.isRegexKey(key.trim())) return;
             const removals = new Set(resolution[kind]);
             if (el.checked) removals.add(key);
             else removals.delete(key);

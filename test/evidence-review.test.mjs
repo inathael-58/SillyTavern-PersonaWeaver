@@ -941,3 +941,52 @@ test('PW-12E: edits and persona switches invalidate an earlier review', async ()
     assert.match(app.state.lastError, /Review and confirm/);
     assert.deepEqual(app.writes, []);
 });
+
+test('PW-12E: Step 4 shows a diff when only the secondary-key operator changes', async () => {
+    const app = harness({
+        activeLorebook: linkedLorebook,
+        worldBooks: { [linkedLorebook]: { entries: {
+            7: { ...manualLore.entries[7], keysecondary: ['debt'], selective: true, selectiveLogic: 1 },
+        } } },
+        draft: { target: 'active', loreOn: true, sections: seed, lore: [
+            { ...loreEdit, secondary: ['debt'], logic: 'and_any' },
+        ] },
+    });
+    app.click('loreReview');
+    await new Promise(resolve => setImmediate(resolve));
+    app.change('loreResolution:0:action', 'uid:7');
+    app.change('loreResolution:0:field:logic', true);
+
+    assert.match(app.overlay.innerHTML, /class="pw-lore-diff"[\s\S]*?Before: NOT ALL[\s\S]*?After: AND ANY/);
+    assert.match(app.overlay.innerHTML, /Update 1/);
+    assert.deepEqual(app.writes, []);
+});
+
+test('PW-12E: Step 4 ignores blank existing keys in removal controls and events', async () => {
+    const app = harness({
+        activeLorebook: linkedLorebook,
+        worldBooks: { [linkedLorebook]: { entries: {
+            7: { ...manualLore.entries[7], key: ['', 'wedding', '   '], keysecondary: ['  ', 'debt', ''] },
+        } } },
+        draft: { target: 'active', loreOn: true, sections: seed, lore: [loreEdit] },
+    });
+    app.click('loreReview');
+    await new Promise(resolve => setImmediate(resolve));
+    app.change('loreResolution:0:action', 'uid:7');
+
+    for (const group of ['removePrimary', 'removeSecondary']) {
+        assert.match(app.overlay.innerHTML, new RegExp(`data-field="loreResolution:0:${group}:1"`));
+        for (const index of [0, 2]) {
+            assert.doesNotMatch(app.overlay.innerHTML, new RegExp(`data-field="loreResolution:0:${group}:${index}"`));
+        }
+    }
+    for (const group of ['removePrimary', 'removeSecondary']) {
+        for (const index of [0, 2]) app.change(`loreResolution:0:${group}:${index}`, true);
+        assert.equal(Object.hasOwn(app.state.loreReview.resolutions[0], group), false);
+    }
+
+    assert.match(app.overlay.innerHTML, /Add 0 · Update 0 · Skip 0 · Needs review 1/);
+    app.click('loreReviewConfirm');
+    assert.equal(app.state.loreReview.signature, '');
+    assert.deepEqual(app.writes, []);
+});
