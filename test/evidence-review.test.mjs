@@ -14,7 +14,7 @@ const entryPoint = await readFile(new URL('../index.js', import.meta.url), 'utf8
 const script = entryPoint
     .replace(/^import\s[^;]+;\r?\n/gm, '')
     .replace('import.meta.url', 'extensionUrl')
-    + '\n({ state, onClick, onChange, onInput, requestEvidenceReview });';
+    + '\n({ state, onClick, onChange, onInput, requestEvidenceReview, loreDestination, readLoreSnapshot, stageLoreMerge });';
 
 const summary = '<<SUMMARY>>The player describes the key.<</SUMMARY>>';
 const block = (tag, text) => '<<' + tag + '>>\n' + text + '\n<</' + tag + '>>\n';
@@ -33,7 +33,7 @@ const seed = {
 
 function harness({
     chat = history, raw = summary, finishReason = '', choice = 'ok', send, draft,
-    characters = [], this_chid = -1, worldBooks = {},
+    characters = [], this_chid = -1, worldBooks = {}, activeLorebook = 'Mira’s book', otherLorebook, globalBooks = [],
 } = {}) {
     const overlay = { innerHTML: '', querySelector: () => null };
     const calls = [];
@@ -46,12 +46,15 @@ function harness({
     let boot;
     const ctx = {
         extensionUrl: new URL('../index.js', import.meta.url).href,
-        URL, core, SECTION_KEYS: core.SECTION_KEYS, prompts, lorePlan, renderLoreStep, loreAddLabel, loreCheckMarkup, STRINGS, fmt, resolveUiLang, chat,
+        URL, structuredClone, core, SECTION_KEYS: core.SECTION_KEYS, prompts, lorePlan, renderLoreStep, loreAddLabel, loreCheckMarkup, STRINGS, fmt, resolveUiLang, chat,
         characters, this_chid, name1: 'Mira', name2: 'Ren', user_avatar: 'avatar-a',
         power_user: {
             personas: { 'avatar-a': 'Mira', 'avatar-b': 'Mira' },
             persona_description: core.assemblePersona(seed, 'en'),
-            persona_descriptions: { 'avatar-a': { lorebook: 'Mira’s book' } },
+            persona_descriptions: {
+                'avatar-a': { lorebook: activeLorebook },
+                ...(otherLorebook ? { 'avatar-b': { lorebook: otherLorebook } } : {}),
+            },
         },
         extension_settings: { persona_weaver: { lang: 'en', useCharCard: false } },
         getCurrentLocale: () => 'en',
@@ -66,11 +69,24 @@ function harness({
             removeItem: key => store.delete(key),
         },
         world_names: Object.keys(worldBooks),
+        world_info: { globalSelect: globalBooks },
+        getContext: () => ({
+            executeSlashCommandsWithOptions() {
+                ctx.power_user.persona_descriptions['new-avatar'] = {};
+                return { pipe: 'new-avatar' };
+            },
+        }),
+        getUserAvatars() {},
+        setUserAvatar() {},
         loadWorldInfo(book) {
             bookReads.push(book);
             return Promise.resolve(structuredClone(worldBooks[book]));
         },
-        createWorldInfoEntry(_book, data) { return data.entries[0] = {}; },
+        createWorldInfoEntry(_book, data) {
+            let uid = 0;
+            while (Object.hasOwn(data.entries, uid)) uid++;
+            return data.entries[uid] = { uid };
+        },
         saveWorldInfo(book, data) { writes.push({ book, data }); },
         updateWorldInfoList() {},
         setPersonaDescription() {},
@@ -113,7 +129,7 @@ function harness({
             },
         },
     };
-    const { state, onClick, onChange, onInput, requestEvidenceReview } = runInNewContext(script, ctx);
+    const { state, onClick, onChange, onInput, requestEvidenceReview, loreDestination, readLoreSnapshot, stageLoreMerge } = runInNewContext(script, ctx);
     // Register the extension’s real event listeners without mounting unrelated host UI.
     ctx.mountSettings = ctx.registerSlashCommand = ctx.checkForNewVersion = () => {};
     ctx.mountMenu = () => true;
@@ -127,7 +143,7 @@ function harness({
     const change = (field, value) => onChange({ target: { dataset: { field }, value } });
     const emit = event => listeners.get(event)();
     const input = (field, value) => onInput({ target: { dataset: { field }, value } });
-    return { ctx, state, click, review, calls, overlay, change, emit, input, requests, writes, bookReads, store };
+    return { ctx, state, click, review, calls, overlay, change, emit, input, requests, writes, bookReads, store, loreDestination, readLoreSnapshot, stageLoreMerge };
 }
 
 test('A07: Evolve displays a Moment and full source without enabling application', async () => {
@@ -392,7 +408,7 @@ test('B01: Step 4 restores old keys and accepts legacy replies from notes alone'
     assert.equal(none.state.loreProposals[0].title, 'Prior proposal');
     assert.deepEqual(none.writes, []);
 
-    const ready = harness({ draft: { ...draft, target: 'active', sections: { ...seed },
+    const ready = harness({ activeLorebook: '', draft: { ...draft, target: 'active', sections: { ...seed },
         lore: [{ title: ' Guild ', keysText: ' Ledger, ledger, vault, ', content: ' They copy ledgers. ' }],
     } });
     ready.click('save');
@@ -400,9 +416,11 @@ test('B01: Step 4 restores old keys and accepts legacy replies from notes alone'
     assert.equal(ready.state.lastError, '');
     assert.equal(ready.writes[0].book, 'PW - Mira');
     const entry = ready.writes[0].data.entries[0];
-    assert.deepEqual({ ...entry, key: [...entry.key] }, {
-        key: ['Ledger', 'vault'], comment: 'Guild', content: 'They copy ledgers.', order: 100,
-    });
+    assert.deepEqual(entry.key, ['Ledger', 'vault']);
+    assert.equal(entry.comment, 'Guild');
+    assert.equal(entry.content, 'They copy ledgers.');
+    assert.equal(entry.order, 100);
+    assert.equal(entry.selective, false);
 });
 
 test('B02: Step 4 keeps secondary keys and unfinished edits across Undo and refresh', async () => {
@@ -616,7 +634,7 @@ test('K06: check the target lorebook on request and protect its existing regex e
     const draft = { name: 'Mira', target: 'active', loreOn: true, sections: seed,
         lore: [{ title: 'Existing regex', primary: ['ledger'], content: 'An overwrite would lose its regex.' }],
     };
-    const app = harness({ draft, worldBooks });
+    const app = harness({ draft, worldBooks, activeLorebook: 'PW - Mira' });
     app.click('tab:weave');
     assert.deepEqual(app.bookReads, []);
     app.click('loreCheckBook');
@@ -628,7 +646,7 @@ test('K06: check the target lorebook on request and protect its existing regex e
 
     app.click('save');
     await new Promise(resolve => setImmediate(resolve));
-    assert.match(app.state.lastError, /uses a regular expression/);
+    assert.match(app.state.lastError, /existing lore entry may match/);
     assert.deepEqual(app.writes, []);
     assert.deepEqual(regex.key, ['/ledger/i']);
 
@@ -640,4 +658,139 @@ test('K06: check the target lorebook on request and protect its existing regex e
     assert.equal(app.state.lore[0].primary.length, 9);
     assert.deepEqual(app.writes, []);
     assert.deepEqual(app.calls, []);
+});
+
+const linkedLorebook = 'บันทึกของมาลี';
+const manualLore = {
+    entries: {
+        7: { uid: 7, comment: 'The offer', content: 'Original account.', key: ['wedding', 'hand-added'], order: 251,
+            position: 4, depth: 2, sticky: 3, caseSensitive: true, probability: 45, constant: true, custom: { keep: ['yes'] } },
+        9: { uid: 9, comment: 'The offer', content: 'A different account.', key: ['old house'], disable: true },
+    },
+    customBookSetting: true,
+};
+const loreEdit = { title: 'The offer', content: 'Updated account.', primary: ['wedding', 'debt'], secondary: [], logic: 'primary' };
+
+test('S01/S02: Save uses the avatar binding and the planner requires an explicit book and UID to update', async () => {
+    const otherBook = 'Another Mira book';
+    const app = harness({
+        activeLorebook: linkedLorebook, otherLorebook: otherBook,
+        worldBooks: { [linkedLorebook]: manualLore, [otherBook]: { entries: {} } },
+        draft: { target: 'active', loreOn: true, sections: seed, lore: [loreEdit] },
+    });
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(app.bookReads, [linkedLorebook]);
+    assert.deepEqual(app.writes, []);
+    assert.match(app.state.lastError, /existing lore entry may match/);
+    assert.equal(app.ctx.power_user.persona_descriptions['avatar-b'].lorebook, otherBook);
+
+    const snapshot = await app.readLoreSnapshot(app.loreDestination());
+    const candidates = lorePlan.planLoreMerge(snapshot, [loreEdit]).operations[0].candidates;
+    assert.deepEqual(candidates.map(({ uid, disabled }) => [uid, disabled]), [['7', false], ['9', true]]);
+    const invalid = lorePlan.planLoreMerge(snapshot, [loreEdit], [
+        { action: 'update', book: otherBook, uid: 7, fields: ['content'] },
+    ]);
+    assert.equal(invalid.operations[0].action, 'conflict');
+    assert.throws(() => app.stageLoreMerge(snapshot, invalid), /existing lore entry may match/);
+
+    const approve = [{ action: 'update', book: linkedLorebook, uid: 7, fields: ['content'] }];
+    const plan = lorePlan.planLoreMerge(snapshot, [loreEdit], approve);
+    assert.deepEqual(plan.operations[0].diff, [{ field: 'content', before: 'Original account.', after: 'Updated account.' }]);
+    const staged = app.stageLoreMerge(snapshot, plan);
+    assert.deepEqual(staged, { ...manualLore, entries: { ...manualLore.entries, 7: { ...manualLore.entries[7], content: 'Updated account.' } } });
+    assert.deepEqual(snapshot.data, manualLore);
+    assert.equal(lorePlan.planLoreMerge({ ...snapshot, data: staged }, [loreEdit], approve).operations[0].action, 'skip');
+    assert.deepEqual(app.writes, []);
+});
+
+test('S03: Grow uses an unused stage name and preserves the source binding when no lore changes', async () => {
+    const base = 'PW - Mira (New stage)';
+    const branch = { title: 'New stage', lorebook: linkedLorebook, fromAvatar: 'avatar-a' };
+    const worldBooks = {
+        [linkedLorebook]: manualLore,
+        [base]: { entries: {} },
+        [base + ' 2']: { entries: {} },
+    };
+    const draft = { target: 'new', name: 'Mira', branch, loreOn: true, sections: seed };
+    const noChanges = harness({ draft, worldBooks });
+    noChanges.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(noChanges.state.lastError, '');
+    assert.deepEqual(noChanges.bookReads, []);
+    assert.deepEqual(noChanges.writes, []);
+    assert.equal(noChanges.ctx.power_user.persona_descriptions['new-avatar'].lorebook, linkedLorebook);
+
+    const changes = harness({ draft: {
+        ...draft, lore: [{ title: 'A new journey', primary: ['river ferry'], content: 'They crossed the river by ferry on the first night.' }],
+    }, worldBooks });
+    changes.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(changes.state.lastError, '');
+    assert.deepEqual(changes.bookReads, [linkedLorebook]);
+    assert.equal(changes.writes[0].book, base + ' 3');
+    assert.deepEqual(changes.writes[0].data.entries[7], manualLore.entries[7]);
+    assert.deepEqual(changes.writes[0].data.entries[9], manualLore.entries[9]);
+    assert.equal(changes.writes[0].data.entries[0].comment, 'A new journey');
+    assert.equal(changes.ctx.power_user.persona_descriptions['new-avatar'].lorebook, base + ' 3');
+    assert.equal(Object.hasOwn(manualLore.entries, 0), false);
+});
+
+test('S03/S05: Save stops on shared or missing lorebooks before writing or switching links', async () => {
+    const draft = { target: 'active', loreOn: true, sections: seed, lore: [loreEdit] };
+    const shared = harness({ draft, activeLorebook: linkedLorebook, otherLorebook: linkedLorebook,
+        worldBooks: { [linkedLorebook]: manualLore },
+    });
+    shared.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(shared.state.lastError, /is shared/);
+    assert.match(shared.overlay.innerHTML, /บันทึกของมาลี 2/);
+    assert.deepEqual(shared.writes, []);
+    assert.equal(shared.ctx.power_user.persona_descriptions['avatar-a'].lorebook, linkedLorebook);
+    assert.equal(shared.ctx.power_user.persona_descriptions['avatar-b'].lorebook, linkedLorebook);
+
+    for (const target of [
+        draft,
+        { ...draft, target: 'new', name: 'Mira', branch: { title: 'Next', lorebook: linkedLorebook } },
+    ]) {
+        const app = harness({ draft: target, activeLorebook: linkedLorebook });
+        app.click('save');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.match(app.state.lastError, /Could not read/);
+        assert.deepEqual(app.bookReads, [linkedLorebook]);
+        assert.deepEqual(app.writes, []);
+        assert.equal(app.state.lore.length, 1);
+        assert.equal(app.ctx.power_user.persona_descriptions['new-avatar'], undefined);
+    }
+});
+
+test('S04: stage primary and AND ANY entries with host UIDs and explicitly enable a disabled entry', async () => {
+    const app = harness({ activeLorebook: linkedLorebook, worldBooks: { [linkedLorebook]: manualLore } });
+    const snapshot = await app.readLoreSnapshot(app.loreDestination());
+    const next = [
+        { title: 'Ferry', content: 'The first ferry sets out in the morning.', primary: ['ferry crossing'], secondary: [], logic: 'primary' },
+        { title: 'Weather', content: 'The pass floods during a storm.', primary: ['mountain pass'], secondary: ['storm'], logic: 'and_any', priority: 'high' },
+        loreEdit,
+    ];
+    const plan = lorePlan.planLoreMerge(snapshot, next, [
+        undefined, undefined, { action: 'update', book: linkedLorebook, uid: 9, fields: ['disabled'], disabled: false },
+    ]);
+    const staged = app.stageLoreMerge(snapshot, plan);
+    const { 0: primary, 1: conditional, 9: enabled } = staged.entries;
+    assert.deepEqual(primary.key, ['ferry crossing']);
+    assert.deepEqual(primary.keysecondary, []);
+    assert.equal(primary.selective, false);
+    assert.equal(primary.order, 100);
+    assert.deepEqual(conditional.key, ['mountain pass']);
+    assert.deepEqual(conditional.keysecondary, ['storm']);
+    assert.equal(conditional.selective, true);
+    assert.equal(conditional.selectiveLogic, 0);
+    assert.equal(conditional.order, 110);
+    assert.equal(conditional.excludeRecursion, true);
+    assert.equal(conditional.preventRecursion, true);
+    assert.equal(conditional.probability, 100);
+    assert.equal(conditional.constant, false);
+    assert.deepEqual(enabled, { ...manualLore.entries[9], disable: false });
+    assert.equal(snapshot.data.entries[9].disable, true);
+    assert.deepEqual(app.writes, []);
 });

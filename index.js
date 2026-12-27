@@ -25,7 +25,7 @@ import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.j
 import { createDiagnostics } from './diagnostics.js';
 import { installThemePalette } from './theme-palette.js';
 import { getTokenCountAsync } from '../../../tokenizers.js';
-import { createWorldInfoEntry, loadWorldInfo, saveWorldInfo, updateWorldInfoList, world_names } from '../../../world-info.js';
+import { createWorldInfoEntry, loadWorldInfo, saveWorldInfo, updateWorldInfoList, world_names, world_info } from '../../../world-info.js';
 
 import * as api from './api.js';
 import * as core from './core.js';
@@ -752,11 +752,34 @@ async function generateLore() {
 }
 
 function loreDestination() {
-    const book = state.target === 'new' ? bookNameFor(personaName()) : core.loreBookName(personaName());
-    const seedBook = state.target === 'new' ? state.branch?.lorebook : '';
-    const known = Array.isArray(world_names) ? world_names : [];
-    const source = known.includes(book) ? book : known.includes(seedBook) ? seedBook : '';
-    return { book, seedBook, source };
+    const active = state.target === 'active';
+    const branch = active ? null : state.branch;
+    const name = personaName();
+    const base = core.loreBookName(name, branch ? branch.title || ui().growDefaultTitle : '');
+    const descriptors = power_user.persona_descriptions ?? {};
+    const linkedBook = active ? descriptors[user_avatar]?.lorebook || power_user.persona_description_lorebook || '' : '';
+    const seedBook = branch?.lorebook ?? '';
+    const sharedBooks = [
+        ...Object.entries(descriptors).filter(([avatar]) => !active || avatar !== user_avatar).map(([, d]) => d?.lorebook),
+        ...(characters ?? []).map(c => c?.data?.extensions?.world),
+        ...(world_info?.globalSelect ?? []),
+        ...(world_info?.charLore ?? []).flatMap(lore => lore.extraBooks ?? []),
+        getContext()?.chatMetadata?.world_info,
+    ].filter(book => typeof book === 'string' && book);
+    const chosen = lorePlan.chooseLoreDestination({
+        base, linkedBook, seedBook, names: Array.isArray(world_names) ? world_names : [], sharedBooks,
+    });
+    return { ...chosen, base, linkedBook, seedBook, target: state.target, avatar: user_avatar };
+}
+
+async function readLoreSnapshot(destination) {
+    if (!destination.source) return { ...destination, data: { entries: {} } };
+    let data;
+    try { data = await loadWorldInfo(destination.source); } catch { /* report the source below */ }
+    if (!data?.entries || typeof data.entries !== 'object' || Array.isArray(data.entries)) {
+        throw new Error(fmt(ui().loreSourceUnavailable, { book: destination.source }));
+    }
+    return { ...destination, data: structuredClone(data) };
 }
 
 function loreChecks(source) {
@@ -769,14 +792,14 @@ function loreChecks(source) {
 }
 
 async function checkLorebookKeys() {
-    const { source } = loreDestination();
+    const destination = loreDestination();
+    const { source } = destination;
     if (state.busy || !state.loreOn || !source) return;
     const snapshot = { source, status: 'loading', entries: [] };
     state.loreBookCheck = snapshot;
     render();
     try {
-        const data = await loadWorldInfo(source);
-        if (!data?.entries) throw new Error('Missing lorebook data');
+        const { data } = await readLoreSnapshot(destination);
         snapshot.entries = Object.values(data.entries).filter(Boolean).map(entry => ({
             title: String(entry.comment ?? ''),
             primary: lorePlan.normalizeKeys(entry.key),
@@ -1029,14 +1052,6 @@ function setDraftSize(size) {
     syncSettingsApi();
 }
 
-/** The lorebook a new persona writes to. A grown one never shares the book of the persona it grew from. */
-function bookNameFor(name) {
-    if (!state.branch) return core.loreBookName(name);
-    let book = core.loreBookName(name, state.branch.title || ui().growDefaultTitle);
-    if (book === state.branch.lorebook || book === core.loreBookName(name)) book = core.loreBookName(name, `${state.branch.title || ui().growDefaultTitle} 2`);
-    return book;
-}
-
 function undo() {
     const last = state.history.pop();
     if (!last) return;
@@ -1050,38 +1065,56 @@ function undo() {
     }
 }
 
-/**
- * Write entries to a lorebook. `seedFrom`: a book to start from when this one does not exist yet,
- * so a grown persona keeps the lore of the persona it grew from and adds its own.
- */
-async function writeLorebook(book, entries, seedFrom = '') {
-    const known = Array.isArray(world_names) ? world_names : [];
-    let data = known.includes(book) ? await loadWorldInfo(book) : null;
-    if (!data && seedFrom && seedFrom !== book && known.includes(seedFrom)) {
-        const src = await loadWorldInfo(seedFrom);
-        if (src?.entries) data = structuredClone(src);
+/** Apply an approved plan to a copy. The host allocates UIDs for new rows. */
+function stageLoreMerge(snapshot, plan) {
+    if (plan.book !== snapshot.book || plan.source !== snapshot.source
+        || plan.operations.some(row => row.action === 'conflict')
+        || (snapshot.requiresChoice && plan.operations.some(row => row.action !== 'skip'))) {
+        throw new Error(ui().loreMergeReviewNeeded);
     }
-    data ??= { entries: {} };
-    if (!data.entries) data.entries = {};
+    const data = structuredClone(snapshot.data);
+    for (const row of plan.operations) {
+        if (row.action === 'skip') continue;
+        if (row.action === 'create') {
+            const entry = createWorldInfoEntry(snapshot.book, data);
+            if (!entry) throw new Error('Could not create a lorebook entry.');
+            Object.assign(entry, structuredClone(row.fields));
+        } else if (row.action === 'update' && Object.hasOwn(data.entries, row.uid)) {
+            Object.assign(data.entries[row.uid], structuredClone(row.patch));
+        } else {
+            throw new Error(ui().loreMergeReviewNeeded);
+        }
+    }
+    return data;
+}
 
-    // Re-saving updates entries with the same title instead of duplicating them.
-    const titles = new Set(entries.map(e => e.title));
-    for (const entry of Object.values(data.entries)) {
-        if (!titles.has(entry?.comment)) continue;
-        const existingKeys = [...lorePlan.normalizeKeys(entry.key), ...lorePlan.normalizeKeys(entry.keysecondary)];
-        if (existingKeys.some(lorePlan.isRegexKey)) throw new Error(fmt(ui().loreExistingRegex, { title: entry.comment }));
+async function writeLorebook(destination, entries) {
+    const snapshot = await readLoreSnapshot(destination);
+    // The current save UI can create unambiguous entries and skip identical ones.
+    // Updates and shared-book choices need the review controls in PW-12E.
+    const plan = lorePlan.planLoreMerge(snapshot, entries);
+    const changes = plan.operations.filter(row => row.action === 'create');
+    const now = loreDestination();
+    if (now.book !== destination.book || now.source !== destination.source || now.target !== destination.target
+        || now.avatar !== destination.avatar || now.requiresChoice !== destination.requiresChoice || !state.loreOn) {
+        throw new Error(ui().loreDestinationChanged);
     }
-    for (const [uid, entry] of Object.entries(data.entries)) {
-        if (titles.has(entry?.comment)) delete data.entries[uid];
+    if (destination.requiresChoice && plan.operations.some(row => row.action !== 'skip')) {
+        throw new Error(fmt(ui().loreSharedChoiceNeeded, { source: destination.source, book: destination.book }));
     }
-    entries.forEach((e, i) => {
-        const entry = createWorldInfoEntry(book, data);
-        if (!entry) throw new Error('Could not create a lorebook entry.');
-        Object.assign(entry, lorePlan.loreEntryFields(e, i));
-    });
-    await saveWorldInfo(book, data, true);
+    if (plan.operations.some(row => row.action === 'conflict')) throw new Error(ui().loreMergeReviewNeeded);
+    if (!changes.length) return null;
+
+    const data = stageLoreMerge(snapshot, plan);
+    await saveWorldInfo(destination.book, data, true);
     await updateWorldInfoList();
-    return book;
+    const afterSave = loreDestination();
+    if (afterSave.target !== destination.target || afterSave.avatar !== destination.avatar
+        || afterSave.base !== destination.base || afterSave.seedBook !== destination.seedBook
+        || afterSave.linkedBook !== destination.linkedBook) {
+        throw new Error(fmt(ui().loreSavedWithoutLink, { book: destination.book }));
+    }
+    return { book: destination.book, written: changes.length };
 }
 
 function updateActivePersona(text, book) {
@@ -1141,12 +1174,14 @@ async function save() {
             if (state.lore.some(e => e.logic === 'and_any' || e.secondary.length)) {
                 throw new Error(t.loreConditionalSaveUnavailable);
             }
-            const entries = lorePlan.legacySaveEntries(state.lore);
+            const entries = state.lore.filter(e => e.title.trim() && e.content.trim());
             if (entries.length) {
-                const branch = state.target === 'new' ? state.branch : null;
-                book = await writeLorebook(state.target === 'new' ? bookNameFor(name) : core.loreBookName(name), entries, branch?.lorebook ?? '');
-                state.loreBookCheck = null;
-                toastr.success(fmt(t.loreSavedOk, { name: book, n: entries.length }), t.title);
+                const saved = await writeLorebook(loreDestination(), entries);
+                if (saved) {
+                    book = saved.book;
+                    state.loreBookCheck = null;
+                    toastr.success(fmt(t.loreSavedOk, { name: book, n: saved.written }), t.title);
+                }
             }
         }
 
@@ -1494,6 +1529,7 @@ ${nameBlock(dis)}
         customKeywordLanguage: settings().customKeywordLanguage,
         autoLanguage: state.loreOn ? loreKeywordLanguage(concreteLang(), 'auto') : '',
         bookName: destination.book, seedBook: destination.seedBook,
+        sharedSource: destination.requiresChoice ? destination.source : '',
         checks: state.loreOn ? loreChecks(destination.source) : null,
         canCheckBook: Boolean(destination.source),
         bookStatus: state.loreBookCheck?.source === destination.source ? state.loreBookCheck?.status : '',
