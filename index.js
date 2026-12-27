@@ -58,6 +58,8 @@ const DRAFT_KEY = 'persona_weaver_draft';
 const DEFAULTS = Object.freeze({
     uiLang: 'auto',
     lang: 'auto',
+    keywordLanguage: 'auto',
+    customKeywordLanguage: '',
     thaiSpacing: true,
     useCharCard: true,
     weaveTokens: 1500,
@@ -99,6 +101,7 @@ const state = {
     sections: core.emptySections(),
     loreOn: false,
     lore: [],
+    loreProposals: [],
     selectAfter: true,
     msgCount: DEFAULTS.messages,
     freedom: DEFAULTS.freedom,
@@ -346,7 +349,10 @@ function tidy(text) {
 }
 
 function pushHistory(draft) {
-    state.history.push({ sections: { ...state.sections }, lore: lorePlan.copyLoreDraft(state.lore), draft });
+    state.history.push({
+        sections: { ...state.sections }, lore: lorePlan.copyLoreDraft(state.lore),
+        loreProposals: lorePlan.copyLoreDraft(state.loreProposals), draft,
+    });
     if (state.history.length > 10) state.history.shift();
 }
 
@@ -366,7 +372,7 @@ function budgetNow() {
  * Every request goes through here: the user sees the task, the API, the size of the request
  * and (on demand) the exact text, and must press Send. Nothing is sent otherwise.
  */
-async function callModel(p, responseLength, task, { beforeSend, onTruncated, beforeRecord } = {}) {
+async function callModel(p, responseLength, task, { beforeSend, onTruncated, beforeRecord, retryThinking = true } = {}) {
     const t = ui();
     let note = '';
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -394,7 +400,7 @@ async function callModel(p, responseLength, task, { beforeSend, onTruncated, bef
             // A thinking model used the whole budget on its reasoning. Remember that this source
             // thinks, so it gets more room from now on, and offer to send once more (the user
             // still confirms: nothing goes out without asking).
-            if (!(err instanceof api.ThinkingOnly) || attempt > 0 || maxTokens >= core.thinkingBudget(responseLength)) throw err;
+            if (!(err instanceof api.ThinkingOnly) || !retryThinking || attempt > 0 || maxTokens >= core.thinkingBudget(responseLength)) throw err;
             markThinking(src);
             note = fmt(t.thinkingRetry, { n: maxTokens });
         } finally {
@@ -698,13 +704,24 @@ async function condense() {
     });
 }
 
+function loreKeywordLanguage(lang, choice) {
+    const s = settings();
+    const current = characters?.[this_chid];
+    const sample = current && current === targetChar() ? chat : [];
+    return lorePlan.resolveKeywordLanguage(choice ?? s.keywordLanguage, s.customKeywordLanguage, lang, sample);
+}
+
 async function generateLore() {
+    if (!state.loreOn) return;
     await run(async () => {
         const t = ui();
         if (!state.notes.trim() && !state.premise.trim() && !hasSections()) throw new Error(t.needNotes);
+        const lang = concreteLang();
+        const keywordLanguage = loreKeywordLanguage(lang);
+        if (!keywordLanguage) throw new Error(t.loreKeywordCustomRequired);
         const { charCard, cadenceCtx } = await resolveCharContext();
         const p = prompts.buildLorePrompt({
-            lang: concreteLang(),
+            lang, keywordLanguage,
             size: sizeNow(),
             name: personaName(),
             notes: state.notes,
@@ -713,22 +730,32 @@ async function generateLore() {
             cadenceCtx,
             ...identity(),
         });
-        const raw = await callModel(p, settings().otherTokens, t.task_lore);
-        const reply = lorePlan.parseLoreReply(raw);
+        let truncated = false;
+        const raw = await callModel(p, settings().otherTokens, t.task_lore, {
+            retryThinking: false,
+            onTruncated: () => { truncated = true; },
+        });
+        if (truncated) throw new Error(t.evidenceErrorTruncated);
+        const reply = lorePlan.parseLoreExpansion(raw);
         if (reply.kind === 'none') {
             toastr.info(t.loreNoProposal, t.title);
             return;
         }
+        if (reply.kind === 'too-many-keys') throw new Error(t.loreTooManyKeys);
         if (reply.kind === 'invalid') throw new Error(t.errFormat);
-        pushHistory();
-        state.lore = reply.entries.map(e => ({
-            title: tidy(e.title),
-            primary: e.keys,
-            secondary: [],
-            logic: 'primary',
-            content: tidy(e.content),
+
+        state.loreProposals = reply.entries.map(entry => ({
+            ...entry, title: tidy(entry.title), content: tidy(entry.content),
         }));
     });
+}
+
+function addLoreProposal(index) {
+    if (state.busy || !state.loreOn || !state.loreProposals[index]) return;
+    pushHistory();
+    const [entry] = state.loreProposals.splice(index, 1);
+    state.lore.push(entry);
+    render();
 }
 
 async function mine() {
@@ -920,6 +947,7 @@ function openGrown() {
     state.name = g.seed.name;
     state.branch = { title: g.title, fromName: g.seed.name, fromAvatar: g.seed.avatar ?? '', lorebook: g.seed.lorebook ?? '' };
     state.lore = [];
+    state.loreProposals = [];
     setDraftSize(g.size);
     state.grow = null;
     state.mode = 'weave';
@@ -948,6 +976,7 @@ function undo() {
     if (!last) return;
     state.sections = last.sections;
     state.lore = last.lore;
+    state.loreProposals = last.loreProposals;
     if (last.draft) {
         const { size, ...draft } = last.draft;
         Object.assign(state, draft);
@@ -1385,7 +1414,10 @@ ${nameBlock(dis)}
 <details class="pw-preview"><summary>${esc(t.previewSummary)}</summary><pre>${esc(finalText())}</pre></details>`;
 
     const lore = renderLoreStep({
-        entries: state.lore, loreOn: state.loreOn, t, esc, fmt, dis,
+        entries: state.lore, proposals: state.loreProposals, loreOn: state.loreOn, t, esc, fmt, dis,
+        keywordLanguage: lorePlan.keywordLanguageKey(settings().keywordLanguage),
+        customKeywordLanguage: settings().customKeywordLanguage,
+        autoLanguage: state.loreOn ? loreKeywordLanguage(concreteLang(), 'auto') : '',
         bookName: state.loreOn ? (state.target === 'new' ? bookNameFor(personaName()) : core.loreBookName(personaName())) : '',
         seedBook: state.target === 'new' ? state.branch?.lorebook : '',
     });
@@ -1799,13 +1831,14 @@ async function checkForNewVersion(force = false) {
 }
 
 function stashDraft() {
-    const hasWork = state.notes.trim() || state.premise.trim() || state.name.trim() || hasSections() || state.lore.length || state.ideas.length || state.growFocus.trim();
+    const hasWork = state.notes.trim() || state.premise.trim() || state.name.trim() || hasSections() || state.lore.length || state.loreProposals.length || state.ideas.length || state.growFocus.trim();
     if (!hasWork) return;
     try {
         sessionStorage.setItem(DRAFT_KEY, JSON.stringify({
             mode: state.mode, target: state.target, name: state.name, notes: state.notes, freedom: state.freedom,
             premise: state.premise, gender: state.gender, pronouns: state.pronouns, names: state.names, nameInfo: state.nameInfo,
             sections: state.sections, loreOn: state.loreOn, lore: lorePlan.copyLoreDraft(state.lore), charSel: state.charSel, ideas: state.ideas, open: Boolean(document.getElementById('pw_overlay')),
+            loreProposals: lorePlan.copyLoreDraft(state.loreProposals),
             evolveKind: state.evolveKind, growFocus: state.growFocus, branch: state.branch,
         }));
     } catch { /* storage blocked: the draft is lost, the reload still works */ }
@@ -1831,6 +1864,7 @@ function restoreDraft() {
     state.sections = { ...core.emptySections(), ...(draft.sections ?? {}) };
     state.loreOn = Boolean(draft.loreOn);
     state.lore = lorePlan.restoreLoreDraft(draft.lore);
+    state.loreProposals = lorePlan.restoreLoreDraft(draft.loreProposals);
     state.charSel = typeof draft.charSel === 'string' ? draft.charSel : null;
     state.ideas = Array.isArray(draft.ideas) ? draft.ideas : [];
     state.evolveKind = draft.evolveKind === 'grow' ? 'grow' : 'adjust';
@@ -1868,6 +1902,7 @@ function onClick(event) {
         case 'weaveAll': weave(SECTION_KEYS); return;
         case 'regen': weave([arg]); return;
         case 'loreGen': generateLore(); return;
+        case 'loreAdd': addLoreProposal(Number(arg)); return;
         case 'ideas': suggestIdeas(false); return;
         case 'ideasMore': suggestIdeas(true); return;
         case 'ideasClear': state.ideas = []; render(); return;
@@ -1942,6 +1977,11 @@ function onInput(event) {
     else if (field === 'branchTitle') { if (state.branch) state.branch.title = el.value; return; }
     else if (field === 'msgCount') state.msgCount = Math.max(5, Math.min(200, Number(el.value) || DEFAULTS.messages));
     else if (field.startsWith('sec:')) state.sections[field.slice(4)] = el.value;
+    else if (field === 'customKeywordLanguage') {
+        settings().customKeywordLanguage = el.value;
+        saveSettingsDebounced();
+        return;
+    }
     else if (field.startsWith('lore:')) {
         const [, i, prop] = field.split(':');
         const entry = state.lore[Number(i)];
@@ -1987,6 +2027,10 @@ function onChange(event) {
         state.ideas = state.ideas.filter(idea => idea.used);
         state.names = [];
         if (state.nameInfo?.pending) state.nameInfo = null;
+    }
+    else if (field === 'keywordLanguage') {
+        settings().keywordLanguage = lorePlan.keywordLanguageKey(el.value);
+        saveSettingsDebounced();
     }
     else if (field === 'loreOn') state.loreOn = el.checked;
     else if (field === 'evolveKind') state.evolveKind = el.value === 'grow' ? 'grow' : 'adjust';

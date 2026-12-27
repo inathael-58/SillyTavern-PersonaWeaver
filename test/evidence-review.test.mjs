@@ -31,7 +31,7 @@ const seed = {
     rules: 'Write one turn at a time.',
 };
 
-function harness({ chat = history, raw = summary, finishReason = '', choice = 'ok', send, draft } = {}) {
+function harness({ chat = history, raw = summary, finishReason = '', choice = 'ok', send, draft, characters = [], this_chid = -1 } = {}) {
     const overlay = { innerHTML: '', querySelector: () => null };
     const calls = [];
     const listeners = new Map();
@@ -43,7 +43,7 @@ function harness({ chat = history, raw = summary, finishReason = '', choice = 'o
     const ctx = {
         extensionUrl: new URL('../index.js', import.meta.url).href,
         URL, core, SECTION_KEYS: core.SECTION_KEYS, prompts, lorePlan, renderLoreStep, STRINGS, fmt, resolveUiLang, chat,
-        characters: [], this_chid: -1, name1: 'Mira', name2: 'Ren', user_avatar: 'avatar-a',
+        characters, this_chid, name1: 'Mira', name2: 'Ren', user_avatar: 'avatar-a',
         power_user: {
             personas: { 'avatar-a': 'Mira', 'avatar-b': 'Mira' },
             persona_description: core.assemblePersona(seed, 'en'),
@@ -361,18 +361,26 @@ test('B01: Step 4 restores old keys and accepts legacy replies from notes alone'
     assert.equal(app.calls.length, 1);
     assert.match(app.calls[0].prompt, /The guild keeps a ledger/);
     assert.equal(app.state.lastError, '');
-    assert.deepEqual(app.state.lore[0].primary, ['ledger', 'guild']);
+    assert.deepEqual(app.state.lore[0].primary, ['Ledger']);
+    assert.deepEqual(app.state.loreProposals[0].primary, ['ledger', 'guild']);
+    assert.match(app.overlay.innerHTML, /data-act="loreAdd:0"/);
+    app.click('loreAdd:0');
+    assert.deepEqual(app.state.lore[1].primary, ['ledger', 'guild']);
+    assert.equal(app.state.loreProposals.length, 0);
     assert.deepEqual({ ...app.state.sections }, core.emptySections());
     app.click('undo');
     assert.match(app.overlay.innerHTML, /value="Ledger, "/);
+    assert.equal(app.state.lore.length, 1);
+    assert.equal(app.state.loreProposals.length, 1);
     assert.deepEqual(app.writes, []);
 
-    const none = harness({ draft, raw: '@@NONE' });
+    const none = harness({ draft: { ...draft, loreProposals: [{ title: 'Prior proposal', primary: ['guild'], content: 'Text' }] }, raw: '@@NONE' });
     none.click('loreGen');
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(none.calls.length, 1);
     assert.equal(none.state.lastError, '');
     assert.equal(none.state.lore[0].primaryText, 'Ledger, ');
+    assert.equal(none.state.loreProposals[0].title, 'Prior proposal');
     assert.deepEqual(none.writes, []);
 
     const ready = harness({ draft: { ...draft, target: 'active', sections: { ...seed },
@@ -419,4 +427,130 @@ test('B02: Step 4 keeps secondary keys and unfinished edits across Undo and refr
     await new Promise(resolve => setImmediate(resolve));
     assert.match(restored.state.lastError, /secondary keys/);
     assert.deepEqual(restored.writes, []);
+});
+
+test('B03: Expand displays both key groups before the user adds one proposal', async () => {
+    const raw = [
+        '```text', '@@ENTRY | <Guild> | Ledger, ledger, guild', '@@AND_ANY | vault',
+        'The original ledger is kept in the vault.', '', '@@ENTRY | Shop | shop',
+        'The shop keeps a copy.', '```',
+    ].join('\r\n');
+    const app = harness({ draft: { loreOn: true, notes: 'The guild keeps a ledger.' }, raw });
+    app.click('loreGen');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.calls.length, 1);
+    assert.equal(app.state.lastError, '');
+    assert.equal(app.state.lore.length, 0);
+    assert.deepEqual({ ...app.state.loreProposals[0] }, {
+        title: '<Guild>', primary: ['Ledger', 'guild'], secondary: ['vault'],
+        logic: 'and_any', content: 'The original ledger is kept in the vault.',
+    });
+    assert.equal(app.state.loreProposals[1].logic, 'primary');
+    assert.match(app.overlay.innerHTML, /&lt;Guild&gt;/);
+    assert.match(app.overlay.innerHTML, /at least one secondary key vault/);
+    app.click('loreAdd:0');
+    assert.equal(app.state.lore[0].logic, 'and_any');
+    assert.equal(app.state.loreProposals[0].title, 'Shop');
+    assert.deepEqual({ ...app.state.sections }, core.emptySections());
+    assert.deepEqual(app.writes, []);
+});
+
+test('B03: invalid or truncated replies keep existing drafts and proposals and show escaped raw output', async () => {
+    const valid = '@@ENTRY | <Guild> | ledger\nThey copy ledgers.';
+    const draft = { loreOn: true, notes: 'Guild ledger.',
+        lore: [{ title: 'Edited', primary: ['draft'], content: 'My edits' }],
+        loreProposals: [{ title: 'Proposed earlier', primary: ['older'], content: 'Older proposal' }],
+    };
+    for (const [raw, finishReason] of [
+        [valid + '\n@@NONE'],
+        [valid + '\n@@AND_ANY | late'],
+        [valid + '\n@@UNKNOWN | unexpected'],
+        [valid + '\n@@ENTRY | | vault\nNo title.'],
+        [valid + '\n@@ENTRY | Empty | vault'],
+        [valid + '\n@@ENTRY | Extra | vault\n@@AND_ANY | '],
+        [valid + '\n@@ENTRY | Extra | vault\n@@AND_ANY | gate\n@@AND_ANY | door\nDuplicate.'],
+        ['@@ENTRY | <Guild> | /ledger/i\nRegex is not a literal.'],
+        ['```text\n' + valid],
+        [valid, 'MAX_TOKENS'],
+        ['@@ENTRY | <Guild> | a,b,c,d,e,f,g,h,i\nNo silent clipping.'],
+    ]) {
+        const app = harness({ draft, raw, finishReason });
+        app.click('loreGen');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(app.calls.length, 1);
+        assert.equal(app.state.lastRaw, raw);
+        assert.ok(app.state.lastError, raw);
+        assert.equal(app.state.lore[0].content, 'My edits');
+        assert.equal(app.state.loreProposals[0].title, 'Proposed earlier');
+        assert.match(app.overlay.innerHTML, /&lt;Guild&gt;/);
+        assert.doesNotMatch(app.overlay.innerHTML, /<Guild>/);
+        assert.deepEqual(app.writes, []);
+    }
+});
+
+test('Expand cancels before sending and never retries a thinking-only result', async () => {
+    const draft = { loreOn: true, notes: 'The guild keeps a ledger.',
+        lore: [{ title: 'Original', primary: ['ledger'], content: 'My edits' }],
+    };
+    const cancelled = harness({ draft, choice: 'cancel' });
+    const thinking = harness({ draft, send() { throw new ThinkingOnly('No answer', 1); } });
+    for (const app of [cancelled, thinking]) {
+        app.click('loreGen');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(app.calls.length, app === cancelled ? 0 : 1);
+        assert.equal(app.state.lore[0].content, 'My edits');
+        assert.deepEqual(app.writes, []);
+    }
+});
+
+test('K05: Expand derives or overrides the key language without sending the sample or changing content language', async () => {
+    const options = {
+        draft: { loreOn: true, notes: 'The guild keeps a ledger.', charSel: '@current' },
+        characters: [{ avatar: 'ren.png', name: 'Ren', description: 'An English speaker who lives in Valentine Manor.' }],
+        this_chid: 0,
+        chat: [{ is_user: true, mes: 'ข้าฝากกุญแจไว้กับท่านที่บ้านหลังเก่า' }],
+        raw: '@@ENTRY | Manor | Valentine, valentine\nThe guild meets here.',
+    };
+    const auto = harness(options);
+    const autoThaiOption = /<option value="auto"\s*(?:selected)?>Auto \(Thai\)<\/option>/;
+    auto.click('tab:weave');
+    assert.match(auto.overlay.innerHTML, autoThaiOption);
+    auto.click('loreGen');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(auto.calls[0].prompt, /trigger keys in Thai\./);
+    assert.match(auto.calls[0].systemPrompt, /English/);
+    assert.doesNotMatch(auto.calls[0].prompt, /ข้าฝากกุญแจ/);
+    assert.deepEqual(auto.state.loreProposals[0].primary, ['Valentine']);
+
+    auto.change('keywordLanguage', 'en');
+    assert.match(auto.overlay.innerHTML, autoThaiOption);
+
+    const both = harness(options);
+    both.change('keywordLanguage', 'th-en');
+    assert.match(both.overlay.innerHTML, autoThaiOption);
+    both.click('loreGen');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(both.calls[0].prompt, /trigger keys in Thai \+ English\./);
+
+    const otherBot = harness({
+        ...options,
+        draft: { ...options.draft, charSel: 'kae.png' },
+        characters: [...options.characters, { avatar: 'kae.png', name: 'Kae', description: 'An author who keeps the ledger.' }],
+    });
+    otherBot.click('loreGen');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(otherBot.calls[0].prompt, /trigger keys in English\./);
+
+    const custom = harness(options);
+    custom.change('keywordLanguage', 'custom');
+    assert.match(custom.overlay.innerHTML, autoThaiOption);
+    custom.click('loreGen');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(custom.calls.length, 0);
+    assert.match(custom.state.lastError, /Enter a language name or code/);
+    custom.input('customKeywordLanguage', 'es-419');
+    custom.click('loreGen');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(custom.calls[0].prompt, /trigger keys in es-419\./);
+    assert.match(custom.overlay.innerHTML, autoThaiOption);
 });
