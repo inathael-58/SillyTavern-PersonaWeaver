@@ -905,6 +905,49 @@ test('A05: a scoped rewrite ignores other blocks and preserves empty or overflow
     assert.equal(planLayerUpdate({}, optional, ['tension'], 'lean').patch.tension, 'New line.\nFirst known fact.');
 });
 
+test('full Weave grounds LOOK in the individual and allows a brief description', () => {
+    const cases = [
+        ['Creditor in a coastal market', 'Visits the quay every morning to negotiate payment in person.'],
+        ['Princess in a mountain court', 'Spends mornings walking the terraces with her aunt.'],
+        ['Virologist in a modern hospital', 'Starts the day briefing the clinical team in a conference room.'],
+    ];
+    for (const [premise, notes] of cases) {
+        const { prompt } = buildWeavePrompt({ lang: 'en', size: 'lean', premise, notes, sections: emptySections() });
+        assert.ok(prompt.includes(premise));
+        assert.ok(prompt.includes(notes));
+        assert.match(prompt, /<<CORE>>[\s\S]*<<LOOK>>/);
+        assert.doesNotMatch(prompt, /CURRENT DRAFT|signs of a trade/);
+        assert.match(prompt, new RegExp(`LOOK: at most ${SIZES.lean.lookWords} words`));
+        assert.match(prompt, /Ground visible details in \[\[user\]\]'s established traits, specific circumstances, and setting/);
+        assert.match(prompt, /rank alone is insufficient evidence for stains, wear, or body marks/);
+        assert.match(prompt, /When evidence is sparse, keep LOOK brief/);
+    }
+});
+
+test('Weave and LOOK regeneration qualify draft carryover and preserve explicit author details', () => {
+    const oldLook = 'Ink stains on both cuffs.';
+    const authorDetail = '{{user}} wears a blue coat with ink on the left sleeve.';
+    const input = { lang: 'en', notes: authorDetail, sections: { look: oldLook }, premise: 'Creditor in a coastal market' };
+
+    for (const keys of [SECTION_KEYS, ['look']]) {
+        for (const premise of [input.premise, '']) {
+            const { prompt } = buildWeavePrompt({ ...input, keys, premise });
+            assert.ok(prompt.includes(oldLook));
+            assert.match(prompt, /\[\[user\]\] wears a blue coat with ink on the left sleeve\./);
+            assert.doesNotMatch(prompt, /\{\{user\}\}|signs of a trade/);
+            assert.match(prompt, /For LOOK, keep deliberate author details and established facts about \[\[user\]\]/);
+            assert.match(prompt, /Drop unsupported stock embellishments from the earlier wording/);
+            assert.match(prompt, /Preserve explicit appearance facts the author supplied/);
+            assert.match(prompt, /rank alone is insufficient evidence for stains, wear, or body marks/);
+            assert.match(prompt, /<<LOOK>>\n\(look content\)\n<<\/LOOK>>/);
+            if (keys.length === 1) assert.deepEqual(prompt.match(/<<[A-Z]+>>/g), ['<<LOOK>>']);
+        }
+    }
+
+    const voice = buildWeavePrompt({ ...input, keys: ['voice'] });
+    assert.doesNotMatch(voice.prompt, /For LOOK,|<<LOOK>>/);
+});
+
 test('A06: condensation uses ceilings, style examples do not establish facts and Lore can decline', () => {
     const input = {
         lang: 'th', size: 'lean', freedom: 'open', name: 'Mira',
