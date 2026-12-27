@@ -81,6 +81,10 @@ If the chat, source persona or draft changes while a proposal is pending, review
 
 **Lorebook (optional).** Add extra details that appear when their keywords come up in chat. The always-on persona sheet stays intact. Weaver uses the lorebook attached to the active persona. For a new book, it suggests `PW - <persona name>` and adds a number if that name is taken. Saving skips identical entries. In Step 4, open *Review lore changes* to see the destination, choose an entry by UID, check the before and after values and explicitly skip entries. Confirming keeps the plan in the draft until you press Save. Weaver checks the reviewed book again, writes the approved changes, and reads them back before linking the book to the Persona. If the book changed during review, inspect the differences and review it again. If the write result is uncertain, the next save checks the book before attempting a write.
 
+- **Trigger keys.** Choose the key language separately from the persona's language. With the secondary-key rule enabled, World Info needs a match in both groups. The primary and secondary matches can come from different messages within its scan depth.
+- **Shared books and copies.** In the review, choose the shared book explicitly or choose a separate copy. Grow keeps the source book linked when there are no new lore changes. With changes, it seeds a separate book for the new stage.
+- **Save the persona by itself.** Turn off *Add extra details to a lorebook* before saving. Existing lorebook links are retained. To recover from a partial save, check the named book and persona before trying again. If the avatar creation result is uncertain, check Persona Management for the avatar.
+
 ## Notes
 
 - The full persona is shown with a live token count against the size budget.
