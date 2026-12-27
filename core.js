@@ -215,6 +215,154 @@ export function parseTagged(raw, keys = SECTION_KEYS, { includeEmpty = false } =
     return out;
 }
 
+const EVIDENCE_REPLY_KEYS = [...SECTION_KEYS, 'evidence', 'summary', 'title'];
+const EVIDENCE_LEVELS = ['moment', 'pattern', 'change'];
+
+// A fence may wrap the whole reply or just the evidence rows. null means it
+// opened but did not close. Keep the unfenced text intact for tag validation.
+function unwrapReplyFence(text) {
+    const trimmed = text.trim();
+    const open = trimmed.match(/^(`{3,}|~{3,})[^\n`~]*(?:\n|$)/);
+    if (!open) return text;
+    const close = new RegExp(`^${open[1][0]}{${open[1].length},}$`);
+    const lastLine = trimmed.lastIndexOf('\n');
+    if (lastLine < 0 || !close.test(trimmed.slice(lastLine + 1).trim())) return null;
+    return trimmed.slice(open[0].length, lastLine);
+}
+
+function inspectEvidenceBlocks(text) {
+    const markers = [...text.matchAll(/<<\s*(\/?)\s*([A-Za-z_]+)\s*>>/g)];
+    const hasCloser = markers.some(mark => mark[1]);
+    const blocks = new Map();
+    let open = '';
+    for (let i = 0; i < markers.length; i++) {
+        const [tag, slash, name] = markers[i];
+        const key = name.toLowerCase();
+        if (slash) {
+            if (open !== key) return { error: 'invalid-tags', block: key };
+            open = '';
+            continue;
+        }
+        if (blocks.has(key)) return { error: 'duplicate-block', block: key };
+        if (open) return { error: 'truncated', block: open };
+        if (!EVIDENCE_REPLY_KEYS.includes(key)) return { error: 'invalid-tags', block: key };
+        if (hasCloser) open = key;
+        blocks.set(key, text.slice(markers[i].index + tag.length, markers[i + 1]?.index));
+    }
+    // Like detectTruncation in api.js, allow the model to omit every closer
+    // if the required output is present. A partial tag is evidence of a cut.
+    if (open || /<<[^<>\r\n]*>?$/.test(text.trimEnd())) return { error: 'truncated', block: open };
+    const last = markers.at(-1)?.[2].toLowerCase();
+    if (!hasCloser && last && !blocks.get(last).trim()) {
+        return { error: 'truncated', block: last };
+    }
+    if (!blocks.get('summary')?.trim()) {
+        return { error: markers.length && !hasCloser ? 'truncated' : 'missing-summary', block: 'summary' };
+    }
+    return { blocks };
+}
+
+function readEvidenceRows(body, byId, hasFocus) {
+    const claims = [];
+    const lines = body.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+        const row = lines[i].trim();
+        if (!row) continue;
+        const fields = row.match(/^([^|]*)\|([^|]*)\|([^|]*)\|(.*)$/u);
+        const [section, requestedLevel, refsField, claim] = fields?.slice(1).map(field => field.trim()) ?? [];
+        const key = section?.toLowerCase();
+        const level = requestedLevel?.toLowerCase();
+        const line = i + 1;
+        if (!SECTION_KEYS.includes(key) || !EVIDENCE_LEVELS.includes(level) || !refsField || !claim) {
+            return { error: 'malformed-evidence', line };
+        }
+
+        const refs = [...new Set(refsField.split(',').map(ref => ref.trim().toLowerCase()))];
+        let playerCount = 0;
+        let focus = false;
+        for (const ref of refs) {
+            if (!ref) return { error: 'malformed-evidence', line };
+            if (ref === 'focus' && hasFocus === true) {
+                focus = true;
+                continue;
+            }
+            if (ref === 'focus' || !Object.hasOwn(byId, ref)) return { error: 'unknown-ref', line, ref };
+            const entry = byId[ref];
+            if (entry.role === 'player' && !entry.truncated) playerCount++;
+        }
+        const supported = level === 'moment'
+            || (level === 'pattern' && playerCount >= 2)
+            || (level === 'change' && (playerCount >= 1 || focus));
+        claims.push({ section: key, level: supported ? level : 'moment', refs, claim });
+    }
+    return { claims };
+}
+
+/**
+ * Validate an Evolve/Grow reply against its own buildEvidenceWindow().byId.
+ * patch contains eligible proposals for review. The helper never applies them.
+ * conflictingSections accepts known conflicts from the caller. A model can
+ * describe conflicting evidence in a Moment claim. ID checks verify provenance,
+ * while the meaning of free-form claims still requires author review.
+ * rawHtml on errors is escaped for display.
+ */
+export function validateEvidenceReply(raw, {
+    byId = {},
+    hasFocus = false,
+    finishReason = '',
+    truncated = false,
+    conflictingSections = [],
+} = {}) {
+    const rawText = String(raw ?? '');
+    const fail = ({ error, ...details }) => ({
+        status: 'error',
+        error,
+        ...details,
+        patch: {},
+        rawHtml: rawText.replace(/[&<>"']/g, char => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+        })[char]),
+    });
+    if (truncated || /^(MAX_TOKENS|length)$/i.test(String(finishReason).trim())) {
+        return fail({ error: 'truncated' });
+    }
+    const source = unwrapReplyFence(rawText.replace(/\r\n?/g, '\n'));
+    if (source === null) return fail({ error: 'truncated' });
+    const structure = inspectEvidenceBlocks(source);
+    if (structure.error) return fail(structure);
+
+    const body = unwrapReplyFence(structure.blocks.get('evidence') ?? '');
+    if (body === null) return fail({ error: 'truncated', block: 'evidence' });
+    const evidence = readEvidenceRows(body.trim(), byId, hasFocus);
+    if (evidence.error) return fail(evidence);
+    const { claims } = evidence;
+    const conflicts = new Set(Array.from(conflictingSections, key => key.trim().toLowerCase()));
+
+    const sections = {};
+    const patch = {};
+    for (const key of SECTION_KEYS) {
+        if (!structure.blocks.has(key)) continue;
+        const text = structure.blocks.get(key).trim();
+        const sectionClaims = claims.filter(claim => claim.section === key);
+        let level = null;
+        if (sectionClaims.some(claim => claim.level === 'moment')) level = 'moment';
+        else if (sectionClaims.some(claim => claim.level === 'pattern')) level = 'pattern';
+        else if (sectionClaims.length) level = 'change';
+        const conflicting = conflicts.has(key);
+        const acceptable = Boolean(text && level && level !== 'moment' && !conflicting);
+        sections[key] = { text, level, acceptable, conflicting, batchEligible: acceptable && level === 'change' };
+        if (acceptable) patch[key] = text;
+    }
+    return {
+        status: Object.keys(sections).length ? 'proposal' : 'no-change',
+        sections,
+        patch,
+        claims,
+        summary: structure.blocks.get('summary').trim(),
+        title: structure.blocks.get('title')?.trim() ?? '',
+    };
+}
+
 export function splitKeys(raw) {
     const seen = new Set();
     const keys = [];
@@ -812,6 +960,67 @@ export function buildTranscript(chat, {
         total += lines[i].length + 1;
     }
     return kept.join('\n');
+}
+
+function cutEvidenceText(text, limit) {
+    if (limit <= 0) return '';
+    if (limit >= text.length) return text;
+    for (const macro of text.matchAll(/\[\[\s*(?:user|char)\s*\]\]/gi)) {
+        if (macro.index < limit && limit < macro.index + macro[0].length) {
+            return text.slice(0, macro.index).trimEnd();
+        }
+    }
+    // Keep UTF-16 surrogate pairs intact at the cutoff.
+    if (/[\uD800-\uDBFF]/.test(text[limit - 1])) limit--;
+    return text.slice(0, limit).trimEnd();
+}
+
+function evidenceHeader(id, { role, truncated }) {
+    return `[${id}|${role}${truncated ? '|cut' : ''}] `;
+}
+
+/** The newest visible window, with IDs assigned in chronological order per request. */
+export function buildEvidenceWindow(chat, {
+    msgCount = 40,
+    maxChars = 12000,
+    perMessageChars = 1500,
+} = {}) {
+    const messages = visibleMessages(chat);
+    const kept = [];
+    let total = 0;
+    for (let i = messages.length - 1; i >= 0 && kept.length < msgCount; i--) {
+        const message = messages[i];
+        const role = message.is_user === true ? 'player' : 'other';
+        const content = maskMacros(compact(message.mes
+            .replace(/<<|>>/g, tag => tag === '<<' ? '＜＜' : '＞＞')
+            .replace(/\[\s*m\d+\s*\|\s*(?:player|other)\s*(?:\|\s*cut\s*)?\]/gi, header => `［${header.slice(1, -1)}］`)
+            .replace(/[\r\n\u0085\u2028\u2029]+/g, ' '), Infinity));
+        const entry = {
+            role,
+            truncated: content.length > perMessageChars,
+            text: cutEvidenceText(content, perMessageChars),
+        };
+        // Adding an older message renumbers the window. Across all headers,
+        // the net ID cost is exactly the width of the next sequential ID.
+        const id = `m${kept.length + 1}`;
+        const separator = kept.length ? 1 : 0;
+        let header = evidenceHeader(id, entry);
+        if (total + separator + header.length + entry.text.length > maxChars) {
+            // Match the transcript's newest contiguous window. Only the newest
+            // message may be shortened to fit the total budget.
+            if (kept.length) break;
+            entry.truncated = true;
+            header = evidenceHeader(id, entry);
+            if (header.length > maxChars) break;
+            entry.text = cutEvidenceText(entry.text, maxChars - header.length);
+        }
+        total += separator + header.length + entry.text.length;
+        kept.push(entry);
+    }
+    const entries = kept.reverse().map((entry, i) => ({ id: `m${i + 1}`, ...entry }));
+    const byId = Object.fromEntries(entries.map(entry => [entry.id, entry]));
+    const text = entries.map(entry => evidenceHeader(entry.id, entry) + entry.text).join('\n');
+    return { text, entries, byId };
 }
 
 export function styleStats(chat, { maxMessages = 60 } = {}) {
