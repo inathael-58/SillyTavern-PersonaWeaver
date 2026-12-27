@@ -57,11 +57,11 @@ Every suggested name **means something**: each comes as *name, meaning, gimmick*
 | Layer | What it holds |
 |---|---|
 | Core | Who they are, what they want now |
-| Appearance | What others see first, plus one detail they remember (a scar, a scent, a way of standing) |
+| Appearance | Everyday details others can see, such as clothing, fabrics, posture, or signs of a trade |
 | Inner conflict | Competing motives or ways of coping, when the persona supports them |
 | Voice | Rhythm, habits, what they never say |
 | Voice samples | Short lines of dialogue in different moods (angry, tender, deflecting…) |
-| What each knows | Secrets and blind spots between `{{user}}` and `{{char}}` |
+| What each knows | What `{{user}}` and `{{char}}` each know, assume, or overlook, if relevant |
 | Writing rules | Turn length, point of view, never deciding for `{{char}}`, how to end a turn |
 
 Every layer has its own rewrite button. Text you already wrote in a layer is treated as your intent: kept and sharpened, not replaced. *Undo* steps back through the last ten AI changes.
@@ -79,7 +79,7 @@ Every layer has its own rewrite button. Text you already wrote in a layer is tre
 
 If the chat, source persona or draft changes while a proposal is pending, review the current context and ask for a fresh proposal.
 
-**Lorebook split.** Moves backstory episodes and secrets out of the always-on persona into keyword-triggered entries, saves them as a lorebook named `PW - <persona name>` and attaches it to the persona. Saving again updates entries with the same title instead of duplicating them.
+**Lorebook (optional).** Add extra details that appear when their keywords come up in chat. The always-on persona sheet stays intact. Weaver saves the entries in a lorebook named `PW - <persona name>` and attaches it to the persona. Saving again updates entries with the same title instead of duplicating them.
 
 ## Notes
 
