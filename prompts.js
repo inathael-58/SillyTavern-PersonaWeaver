@@ -119,7 +119,9 @@ export function blockSpecs(size, { worldCard = false, writingStyle = '', task = 
     const handoff = worldCard ? 'the scene and its other characters' : '[[char]]';
     return {
         core: `CORE: at most ${s.coreWords} words. Show concrete standing, a value [[user]] protects, a current goal, and its cost or effect on how [[user]] sees the world. Leave future feelings open.`,
-        look: `LOOK: at most ${s.lookWords} words. Keep established appearance and show observable, era-appropriate details of daily life: attire, materials, posture, or signs of a trade. Do not invent scars or violence for drama.`,
+        look: task === 'weave'
+            ? `LOOK: at most ${s.lookWords} words. Preserve explicit appearance facts the author supplied. Ground visible details in [[user]]'s established traits, specific circumstances, and setting. Use attire, materials, or posture when supported by this person's life. A job, title, or social rank alone is insufficient evidence for stains, wear, or body marks. Describe lasting traits separately from details specific to a scene. When evidence is sparse, keep LOOK brief.`
+            : `LOOK: at most ${s.lookWords} words. Keep established appearance and show observable, era-appropriate details of daily life: attire, materials, posture, or signs of a trade. Do not invent scars or violence for drama.`,
         tension: `TENSION: at most ${L.tension} lines (zero is fine), at most ${w} words each. Show competing motives or a way of coping that has a cost, when supported. Leave some choices open.`,
         voice: `VOICE: at most ${s.voiceWords} words. Describe tendencies when [[user]] is at ease or on guard: diction, rhythm, pronouns and forms of address.${styleNote} Keep the established voice.`,
         samples: `SAMPLES: ${exact} ${L.samples} lines, at most ${w} words each. Dialogue only, with parenthesized situations${exact === 'exactly' ? `: ${moods(L.samples)}` : ''}. Let subtext show. Examples establish no events.${styleNote}`,
@@ -289,9 +291,13 @@ export function buildWeavePrompt({ freedom, keys = SECTION_KEYS, lang, size, nam
     if (nib) parts.push(nib);
     parts.push(`AUTHOR'S ROUGH NOTES (keep their facts; do not contradict):\n${notesText(notes, charCard, premise)}`);
     if (draft) {
-        parts.push(hasPremise
-            ? `CURRENT DRAFT (keep what fits the PREMISE and raise its craft; replace outdated details that conflict with the premise; preserve other facts. Do not make it longer):\n${maskMacros(draft)}`
-            : `CURRENT DRAFT (where it already covers a block you write, treat it as the author's intent: keep its facts, raise its craft, do not make it longer):\n${maskMacros(draft)}`);
+        const draftRule = hasPremise
+            ? 'keep what fits the PREMISE and raise its craft; replace outdated details that conflict with the premise; preserve other facts. Do not make it longer.'
+            : 'where it already covers a block you write, treat it as the author\'s intent: keep its facts, raise its craft, do not make it longer.';
+        const lookRule = keys.includes('look') && String(sections?.look ?? '').trim()
+            ? ' For LOOK, keep deliberate author details and established facts about [[user]]. Drop unsupported stock embellishments from the earlier wording; their presence in the draft alone does not establish them as facts.'
+            : '';
+        parts.push(`CURRENT DRAFT (${draftRule}${lookRule}):\n${maskMacros(draft)}`);
     }
     const cc = charBlock(charCard, premise, cadenceCtx);
     if (cc) parts.push(cc);
