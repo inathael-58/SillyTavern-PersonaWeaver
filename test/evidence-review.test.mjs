@@ -1395,3 +1395,58 @@ test('S04: Save recognizes an NFC book binding reported as NFD by the filesystem
     assert.equal(app.persisted[book].entries[0].comment, 'The ferry');
     assert.equal(app.ctx.power_user.persona_descriptions['avatar-a'].lorebook, book);
 });
+
+test('PW-12R: 0.10 and PW-11R drafts survive a fresh-file reload without writing Lorebook or Persona', async () => {
+    // Match the session draft shape from cba7b86 (0.10) and 8be7469 (PW-11R).
+    const oldDraft = {
+        mode: 'weave', target: 'new', name: 'มาลี', notes: 'ขายสมุนไพรในตลาด',
+        premise: 'อ่านบัญชีเก่าของร้าน', gender: 'female', pronouns: 'ข้า',
+        names: [], nameInfo: null,
+        sections: { ...core.emptySections(), core: 'I keep the ledger.', tension: 'ข้าต้องรักษาร้านไว้' },
+        loreOn: true,
+        lore: [
+            { title: 'บัญชี', keysText: 'บัญชี, ledger, ', content: 'สมุดเล่มเดิมยังอยู่ที่ร้าน' },
+            { title: 'Unfinished', keysText: '', content: '' },
+        ],
+        charSel: '', ideas: [], open: true,
+        evolveKind: 'grow', growFocus: 'เปิดร้านของตนเอง',
+        branch: { title: 'The new shop', fromName: 'มาลี', fromAvatar: 'avatar-a', lorebook: 'Seed book' },
+    };
+    for (const [version, draft, freedom] of [
+        ['0.10', oldDraft, 'balanced'],
+        ['PW-11R', { ...oldDraft, freedom: 'defined' }, 'defined'],
+    ]) {
+        const app = harness({ draft });
+        app.click('tab:weave');
+        assert.equal(app.state.freedom, freedom, version);
+        assert.equal(app.state.notes, draft.notes, version);
+        assert.equal(app.state.premise, draft.premise, version);
+        assert.deepEqual({ ...app.state.sections }, draft.sections, version);
+        assert.deepEqual({ ...app.state.branch }, draft.branch, version);
+        assert.deepEqual(app.state.lore[0].primary, ['บัญชี', 'ledger'], version);
+        assert.deepEqual(app.state.lore[0].secondary, [], version);
+        assert.equal(app.state.lore[0].logic, 'primary', version);
+        assert.equal(app.state.lore[0].primaryText, draft.lore[0].keysText, version);
+        assert.equal(app.state.lore[1].title, 'Unfinished', version);
+        assert.equal(app.state.lore[1].content, '', version);
+        assert.deepEqual(app.bookReads, [], version);
+        assert.deepEqual(app.writes, [], version);
+        assert.deepEqual(app.avatarsCreated, [], version);
+        assert.deepEqual(app.effects, [], version);
+
+        app.click('reloadNew');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(app.requests.map(({ url }) => url.pathname.split('/').at(-1)).sort(), [
+            'api.js', 'core.js', 'diagnostics.js', 'i18n.js', 'index.js', 'lore-plan.js', 'lore-ui.js',
+            'manifest.json', 'prompts.js', 'style.css', 'theme-palette.js',
+        ], version);
+        assert.ok(app.requests.every(({ options }) => options.cache === 'reload'), version);
+        const raw = app.store.get('persona_weaver_draft');
+        const reopened = harness({ draft: JSON.parse(raw) });
+        assert.equal(reopened.state.freedom, freedom, version);
+        assert.deepEqual({ ...reopened.state.branch }, draft.branch, version);
+        assert.equal(reopened.state.lore[0].primaryText, draft.lore[0].keysText, version);
+        assert.deepEqual(reopened.state.lore[0].primary, ['บัญชี', 'ledger'], version);
+        assert.deepEqual(reopened.effects, [], version);
+    }
+});
