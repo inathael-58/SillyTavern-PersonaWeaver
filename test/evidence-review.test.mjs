@@ -4,6 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import * as core from '../core.js';
 import * as prompts from '../prompts.js';
+import * as lorePlan from '../lore-plan.js';
+import { renderLoreStep } from '../lore-ui.js';
 import { detectTruncation, ThinkingOnly } from '../api.js';
 import { STRINGS, fmt, resolveUiLang } from '../i18n.js';
 
@@ -12,7 +14,7 @@ const entryPoint = await readFile(new URL('../index.js', import.meta.url), 'utf8
 const script = entryPoint
     .replace(/^import\s[^;]+;\r?\n/gm, '')
     .replace('import.meta.url', 'extensionUrl')
-    + '\n({ state, onClick, onChange, requestEvidenceReview });';
+    + '\n({ state, onClick, onChange, onInput, requestEvidenceReview });';
 
 const summary = '<<SUMMARY>>The player describes the key.<</SUMMARY>>';
 const block = (tag, text) => '<<' + tag + '>>\n' + text + '\n<</' + tag + '>>\n';
@@ -29,14 +31,18 @@ const seed = {
     rules: 'Write one turn at a time.',
 };
 
-function harness({ chat = history, raw = summary, finishReason = '', choice = 'ok', send } = {}) {
+function harness({ chat = history, raw = summary, finishReason = '', choice = 'ok', send, draft } = {}) {
     const overlay = { innerHTML: '', querySelector: () => null };
     const calls = [];
     const listeners = new Map();
+    const requests = [];
+    const writes = [];
+    const store = new Map();
+    if (draft) store.set('persona_weaver_draft', JSON.stringify(draft));
     let boot;
     const ctx = {
         extensionUrl: new URL('../index.js', import.meta.url).href,
-        URL, core, SECTION_KEYS: core.SECTION_KEYS, prompts, STRINGS, fmt, resolveUiLang, chat,
+        URL, core, SECTION_KEYS: core.SECTION_KEYS, prompts, lorePlan, renderLoreStep, STRINGS, fmt, resolveUiLang, chat,
         characters: [], this_chid: -1, name1: 'Mira', name2: 'Ren', user_avatar: 'avatar-a',
         power_user: {
             personas: { 'avatar-a': 'Mira', 'avatar-b': 'Mira' },
@@ -47,6 +53,19 @@ function harness({ chat = history, raw = summary, finishReason = '', choice = 'o
         getCurrentLocale: () => 'en',
         createDiagnostics: () => ({}),
         saveSettingsDebounced() {},
+        saveSettings() {},
+        fetch(url, options) { requests.push({ url, options }); return Promise.resolve(); },
+        location: { reload() {} },
+        sessionStorage: {
+            getItem: key => store.get(key),
+            setItem: (key, val) => store.set(key, val),
+            removeItem: key => store.delete(key),
+        },
+        world_names: [],
+        createWorldInfoEntry(_book, data) { return data.entries[0] = {}; },
+        saveWorldInfo(book, data) { writes.push({ book, data }); },
+        updateWorldInfoList() {},
+        setPersonaDescription() {},
         jQuery(init) { boot = init; },
         installThemePalette() {},
         event_types: { CHAT_CHANGED: 'chat', PERSONA_UPDATED: 'persona' },
@@ -85,13 +104,12 @@ function harness({ chat = history, raw = summary, finishReason = '', choice = 'o
             },
         },
     };
-    const { state, onClick, onChange, requestEvidenceReview } = runInNewContext(script, ctx);
+    const { state, onClick, onChange, onInput, requestEvidenceReview } = runInNewContext(script, ctx);
     // Register the extension’s real event listeners without mounting unrelated host UI.
-    ctx.restoreDraft = () => false;
     ctx.mountSettings = ctx.registerSlashCommand = ctx.checkForNewVersion = () => {};
     ctx.mountMenu = () => true;
     boot();
-    Object.assign(state, { mode: 'evolve', target: 'active', sections: { ...seed } });
+    if (!draft) Object.assign(state, { mode: 'evolve', target: 'active', sections: { ...seed } });
     const click = act => onClick({ target: { closest: () => ({ dataset: { act } }) } });
     const review = kind => {
         state.evolveKind = kind === 'evolve' ? 'adjust' : 'grow';
@@ -99,7 +117,8 @@ function harness({ chat = history, raw = summary, finishReason = '', choice = 'o
     };
     const change = (field, value) => onChange({ target: { dataset: { field }, value } });
     const emit = event => listeners.get(event)();
-    return { ctx, state, click, review, calls, overlay, change, emit };
+    const input = (field, value) => onInput({ target: { dataset: { field }, value } });
+    return { ctx, state, click, review, calls, overlay, change, emit, input, requests, writes, store };
 }
 
 test('A07: Evolve displays a Moment and full source without enabling application', async () => {
@@ -324,4 +343,80 @@ test('a stale conflict from the Evolve button never reaches Raw output', async (
     assert.equal(app.state.lastRaw, '');
     assert.match(app.overlay.innerHTML, /out of date/);
     assert.doesNotMatch(app.overlay.innerHTML, /Old persona/);
+});
+
+test('B01: Step 4 restores old keys and accepts legacy replies from notes alone', async () => {
+    const draft = {
+        loreOn: true, notes: 'The guild keeps a ledger.',
+        lore: [{ title: '<Guild>', keysText: 'Ledger, ', content: '' }],
+    };
+    const app = harness({ draft, raw: '@@ENTRY | Guild | ledger, guild\nThey copy ledgers.' });
+    app.click('tab:weave');
+    assert.deepEqual(app.state.lore[0].primary, ['Ledger']);
+    assert.equal(app.state.lore[0].logic, 'primary');
+    assert.match(app.overlay.innerHTML, /value="&lt;Guild&gt;"/);
+    assert.match(app.overlay.innerHTML, /value="Ledger, "/);
+    app.click('loreGen');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.calls.length, 1);
+    assert.match(app.calls[0].prompt, /The guild keeps a ledger/);
+    assert.equal(app.state.lastError, '');
+    assert.deepEqual(app.state.lore[0].primary, ['ledger', 'guild']);
+    assert.deepEqual({ ...app.state.sections }, core.emptySections());
+    app.click('undo');
+    assert.match(app.overlay.innerHTML, /value="Ledger, "/);
+    assert.deepEqual(app.writes, []);
+
+    const none = harness({ draft, raw: '@@NONE' });
+    none.click('loreGen');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(none.calls.length, 1);
+    assert.equal(none.state.lastError, '');
+    assert.equal(none.state.lore[0].primaryText, 'Ledger, ');
+    assert.deepEqual(none.writes, []);
+
+    const ready = harness({ draft: { ...draft, target: 'active', sections: { ...seed },
+        lore: [{ title: ' Guild ', keysText: ' Ledger, ledger, vault, ', content: ' They copy ledgers. ' }],
+    } });
+    ready.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ready.state.lastError, '');
+    assert.equal(ready.writes[0].book, 'PW - Mira');
+    const entry = ready.writes[0].data.entries[0];
+    assert.deepEqual({ ...entry, key: [...entry.key] }, {
+        key: ['Ledger', 'vault'], comment: 'Guild', content: 'They copy ledgers.', order: 100,
+    });
+});
+
+test('B02: Step 4 keeps secondary keys and unfinished edits across Undo and refresh', async () => {
+    const conditional = {
+        title: 'Guild', primary: ['ledger'], secondary: ['vault'], logic: 'and_any', content: 'A secret ledger.',
+    };
+    const draft = { name: 'Mira', loreOn: true, sections: { ...seed }, lore: [{ ...conditional, title: 'Remove me' }, conditional] };
+    const app = harness({ draft });
+    app.click('loreRemove:0');
+    const saved = app.state.history.at(-1).lore[1];
+    assert.notEqual(app.state.lore[0].primary, saved.primary);
+    assert.notEqual(app.state.lore[0].secondary, saved.secondary);
+    app.input('lore:0:keys', 'ink, ink, ');
+    app.click('undo');
+    assert.deepEqual(app.state.lore[1], conditional);
+
+    app.input('lore:1:keys', 'Ledger, ');
+    app.click('reloadNew');
+    await new Promise(resolve => setImmediate(resolve));
+    for (const file of ['lore-plan.js', 'lore-ui.js']) {
+        const request = app.requests.find(({ url }) => url.pathname.endsWith('/' + file));
+        assert.equal(request?.options.cache, 'reload');
+    }
+    const restored = harness({ draft: JSON.parse(app.store.get('persona_weaver_draft')) });
+    const entry = restored.state.lore[1];
+    assert.deepEqual({ ...entry, primary: [...entry.primary], secondary: [...entry.secondary] }, {
+        ...conditional, primary: ['Ledger'], primaryText: 'Ledger, ',
+    });
+    assert.deepEqual(restored.writes, []);
+    restored.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(restored.state.lastError, /secondary keys/);
+    assert.deepEqual(restored.writes, []);
 });
