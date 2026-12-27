@@ -704,11 +704,11 @@ async function condense() {
     });
 }
 
-function loreKeywordLanguage(lang) {
+function loreKeywordLanguage(lang, choice) {
     const s = settings();
     const current = characters?.[this_chid];
     const sample = current && current === targetChar() ? chat : [];
-    return lorePlan.resolveKeywordLanguage(s.keywordLanguage, s.customKeywordLanguage, lang, sample);
+    return lorePlan.resolveKeywordLanguage(choice ?? s.keywordLanguage, s.customKeywordLanguage, lang, sample);
 }
 
 async function generateLore() {
@@ -1417,7 +1417,7 @@ ${nameBlock(dis)}
         entries: state.lore, proposals: state.loreProposals, loreOn: state.loreOn, t, esc, fmt, dis,
         keywordLanguage: lorePlan.keywordLanguageKey(settings().keywordLanguage),
         customKeywordLanguage: settings().customKeywordLanguage,
-        autoLanguage: state.loreOn ? loreKeywordLanguage(concreteLang()) : '',
+        autoLanguage: state.loreOn ? loreKeywordLanguage(concreteLang(), 'auto') : '',
         bookName: state.loreOn ? (state.target === 'new' ? bookNameFor(personaName()) : core.loreBookName(personaName())) : '',
         seedBook: state.target === 'new' ? state.branch?.lorebook : '',
     });

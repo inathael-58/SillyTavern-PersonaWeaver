@@ -512,8 +512,9 @@ test('K05: Expand derives or overrides the key language without sending the samp
         raw: '@@ENTRY | Manor | Valentine, valentine\nThe guild meets here.',
     };
     const auto = harness(options);
+    const autoThaiOption = /<option value="auto"\s*(?:selected)?>Auto \(Thai\)<\/option>/;
     auto.click('tab:weave');
-    assert.match(auto.overlay.innerHTML, /Auto \(Thai\)/);
+    assert.match(auto.overlay.innerHTML, autoThaiOption);
     auto.click('loreGen');
     await new Promise(resolve => setImmediate(resolve));
     assert.match(auto.calls[0].prompt, /trigger keys in Thai\./);
@@ -521,8 +522,12 @@ test('K05: Expand derives or overrides the key language without sending the samp
     assert.doesNotMatch(auto.calls[0].prompt, /ข้าฝากกุญแจ/);
     assert.deepEqual(auto.state.loreProposals[0].primary, ['Valentine']);
 
+    auto.change('keywordLanguage', 'en');
+    assert.match(auto.overlay.innerHTML, autoThaiOption);
+
     const both = harness(options);
     both.change('keywordLanguage', 'th-en');
+    assert.match(both.overlay.innerHTML, autoThaiOption);
     both.click('loreGen');
     await new Promise(resolve => setImmediate(resolve));
     assert.match(both.calls[0].prompt, /trigger keys in Thai \+ English\./);
@@ -538,6 +543,7 @@ test('K05: Expand derives or overrides the key language without sending the samp
 
     const custom = harness(options);
     custom.change('keywordLanguage', 'custom');
+    assert.match(custom.overlay.innerHTML, autoThaiOption);
     custom.click('loreGen');
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(custom.calls.length, 0);
@@ -546,4 +552,5 @@ test('K05: Expand derives or overrides the key language without sending the samp
     custom.click('loreGen');
     await new Promise(resolve => setImmediate(resolve));
     assert.match(custom.calls[0].prompt, /trigger keys in es-419\./);
+    assert.match(custom.overlay.innerHTML, autoThaiOption);
 });
