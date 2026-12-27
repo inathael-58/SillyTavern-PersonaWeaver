@@ -37,7 +37,7 @@
 | [x] | [PW-12A · S](https://github.com/inathael-58/SillyTavern-PersonaWeaver/pull/32) | 11R | แยก lore-plan.js และ lore-ui.js ตั้งแต่ต้น ลงทะเบียน FILES และอ่านร่างเดิม | B01–02 |
 | [x] | [PW-12B · M](https://github.com/inathael-58/SillyTavern-PersonaWeaver/pull/33) | 12A | สร้าง Expand พร้อมภาษาคีย์แยกจากเนื้อหาและอ่านรูปแบบเดิมได้ | B01–03, K05 |
 | [x] | [PW-12C · M](https://github.com/inathael-58/SillyTavern-PersonaWeaver/pull/34) | 12A | คีย์หลัก คีย์รอง AND ANY และคำเตือนภาษาไทยในเครื่อง | K01–06 |
-| [ ] | PW-12D · M | 12A | วางแผนรวมตามเล่มและ UID เก็บการตั้งค่าเดิม ตรวจชื่อชนและ Grow | S01–04 |
+| [x] | [PW-12D · M](https://github.com/inathael-58/SillyTavern-PersonaWeaver/pull/35) | 12A | วางแผนรวมตามเล่มและ UID เก็บการตั้งค่าเดิม ตรวจชื่อชนและ Grow | S01–04 |
 | [ ] | PW-12E · M | 12B, 12C, 12D | หน้าตรวจคีย์และผลต่างบนมือถือ เลือกปลายทางได้ | B04–05, K01–06, S01–02 |
 | [ ] | PW-12F · M | 12E | บันทึกเล่มก่อน ตรวจผลและแจ้งเมื่อสำเร็จเพียงส่วนเดียว | S01–08 |
 | [ ] | PW-12R · S | 12F | เปิดร่าง 0.10/0.11 และทดสอบกับ World Info จริง อัปเดตคู่มือและรุ่น | B, K, S, R |

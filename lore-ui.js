@@ -1,5 +1,7 @@
 // Render Step 4 cards. The overlay handles their delegated events.
 
+import { isRegexKey } from './lore-plan.js';
+
 function keyEditor(entry, field, { t, esc, dis }) {
     const unknown = !['primary', 'and_any'].includes(entry.logic);
     const secondaryVisible = entry.logic === 'and_any' || entry.secondary.length || entry.secondaryText;
@@ -31,17 +33,130 @@ export function loreAddLabel(check, t) {
     return check.warnings.length && !check.errors.length ? t.loreAddWithWarnings : t.loreAddProposal;
 }
 
-function loreEditor(entry, i, check, { t, esc, fmt, dis }) {
+const PLAN_STATUS = {
+    create: 'lorePlanCreate', update: 'lorePlanUpdate', skip: 'lorePlanSkip', conflict: 'lorePlanConflict',
+};
+
+const PLAN_REASON = {
+    user: 'lorePlanSkippedByUser', unchanged: 'lorePlanUnchanged', 'choose-target': 'lorePlanChooseTarget',
+    'choose-fields': 'lorePlanChooseFields', 'invalid-entry': 'lorePlanInvalidEntry',
+    'invalid-key-patch': 'lorePlanInvalidPatch', 'invalid-target': 'lorePlanChooseTarget',
+    'missing-source': 'loreReviewStale', 'invalid-resolution': 'lorePlanChooseTarget',
+};
+
+export function lorePlanStatusMarkup(row, { t, esc, fmt }) {
+    const reason = PLAN_REASON[row.reason];
+    const reasonLine = reason ? `<div class="pw-hint">${esc(t[reason])}</div>` : '';
+    const uidLine = row.uid != null ? `<div>${esc(fmt(t.lorePlanUid, { uid: row.uid }))}</div>` : '';
+    if (row.action !== 'update') return uidLine + reasonLine;
+    const fields = {
+        comment: t.loreEntryTitle, content: t.loreEntryContent, selective: t.loreKeyLogic,
+        selectiveLogic: t.loreKeyLogic, disable: t.lorePlanAvailability,
+        key: t.lorePrimaryKeys, keysecondary: t.loreSecondaryInput,
+    };
+    const display = (value, field) => {
+        if (field === 'disable') return value ? t.lorePlanDisabled : t.lorePlanEnabled;
+        if (field === 'selective') return value ? t.loreSecondaryKeys : t.lorePrimaryOnly;
+        return String(value ?? '') || t.lorePlanNone;
+    };
+    const changes = row.diff.filter(change => change.field !== 'selectiveLogic').map(change => {
+        const { field, before, after, added, removed } = change;
+        const detail = added
+            ? `<span>${esc(fmt(t.lorePlanKeysAdded, { keys: added.join(', ') || t.lorePlanNone }))}</span>
+               <span>${esc(fmt(t.lorePlanKeysRemoved, { keys: removed.join(', ') || t.lorePlanNone }))}</span>`
+            : `<span>${esc(fmt(t.lorePlanBefore, { value: display(before, field) }))}</span>
+               <span>${esc(fmt(t.lorePlanAfter, { value: display(after, field) }))}</span>`;
+        return `<div><strong>${esc(fields[field] ?? field)}</strong>${detail}</div>`;
+    }).join('');
+    return `${uidLine}
+        ${row.disabled ? `<div class="pw-hint">${esc(t.lorePlanDisabled)}</div>` : ''}
+        <div class="pw-lore-diff">${changes}</div>`;
+}
+
+export function loreReviewSummaryMarkup(plan, { t, esc, fmt, dis }) {
     return `
-<div class="pw-lore-entry">
-  <div class="pw-row">
-    <input class="text_pole" data-field="lore:${i}:title" value="${esc(entry.title)}" placeholder="${esc(t.loreEntryTitle)}">
-    <button class="menu_button pw-mini" data-act="loreRemove:${i}" title="${esc(t.loreRemove)}" ${dis}><i class="fa-solid fa-xmark"></i></button>
-  </div>
-  ${keyEditor(entry, `lore:${i}`, { t, esc, dis })}
-  <div data-lore-check="lore:${i}">${loreCheckMarkup(check, { t, esc, fmt })}</div>
-  <textarea class="text_pole" rows="4" data-field="lore:${i}:content" placeholder="${esc(t.loreEntryContent)}">${esc(entry.content)}</textarea>
-</div>`;
+<div class="pw-hint" role="status">${esc(fmt(t.lorePlanTotals, plan.counts))}</div>
+${plan.needsWriter ? `<div class="pw-hint">${esc(t.loreReviewNeedsWriter)}</div>` : ''}
+${plan.confirmed
+    ? `<div role="status">${esc(t.loreReviewConfirmed)}</div>`
+    : `<button class="menu_button pw-primary" data-act="loreReviewConfirm" ${dis || (plan.needsChoice || plan.counts.conflict ? 'disabled' : '')}>${esc(t.loreReviewConfirm)}</button>`}`;
+}
+
+function targetControls(i, row, { review, t, esc, fmt, dis }) {
+    const resolution = review.resolutions[i];
+    const value = resolution?.action === 'update' ? 'uid:' + resolution.uid : resolution?.action ?? 'auto';
+    const options = (key, label) => `<option value="${esc(key)}" ${key === value ? 'selected' : ''}>${esc(label)}</option>`;
+    const originals = review.snapshot.data.entries;
+    const candidates = new Set((row.candidates ?? []).map(item => item.uid));
+    const existing = resolution?.action === 'update' ? originals[resolution.uid] : null;
+    const base = `loreResolution:${i}`;
+    const check = (field, checked, label) => `
+<label class="pw-check">
+  <input type="checkbox" data-field="${field}" ${checked ? 'checked' : ''} ${dis}>
+  <span>${esc(label)}</span>
+</label>`;
+    const fields = [
+        ['title', t.loreEntryTitle], ['content', t.loreEntryContent], ['primary', t.lorePrimaryKeys],
+        ['secondary', t.loreSecondaryInput], ['logic', t.loreKeyLogic],
+    ];
+    const removals = (kind, keys) => Array.isArray(keys) && keys.length ? `
+<div class="pw-hint">${esc(fmt(t.lorePlanExistingKeys, { keys: keys.join(', ') }))}</div>
+${keys.map((key, k) => typeof key === 'string' && !isRegexKey(key.trim())
+        ? check(`${base}:${kind}:${k}`, resolution[kind]?.includes(key), fmt(t.lorePlanRemoveKey, { key })) : '').join('')}` : '';
+    return `
+<label class="pw-field">${esc(t.lorePlanTarget)}
+  <select class="text_pole" data-field="${base}:action" ${dis}>
+    ${options('auto', t.lorePlanAuto)}
+    ${options('create', t.lorePlanSeparate)}
+    ${options('skip', t.lorePlanSkip)}
+    ${Object.entries(originals).filter(([, old]) => old).map(([uid, old]) => options('uid:' + uid,
+        [fmt(t.lorePlanUid, { uid }), old.comment || t.loreUntitled,
+            ...(old.disable ? [t.lorePlanDisabled] : []), ...(candidates.has(uid) ? [t.lorePlanSuggested] : [])].join(' · '))).join('')}
+  </select>
+</label>
+${existing ? `
+<div class="pw-lore-review-fields">
+  <strong>${esc(t.lorePlanChooseFields)}</strong>
+  ${fields.map(([field, label]) => check(`${base}:field:${field}`, resolution.fields.includes(field), label)).join('')}
+  ${removals('removePrimary', existing.key)}
+  ${removals('removeSecondary', existing.keysecondary)}
+  <label class="pw-field">${esc(t.lorePlanAvailability)}
+    <select class="text_pole" data-field="${base}:disable" ${dis}>
+      <option value="keep">${esc(existing.disable ? t.lorePlanKeepDisabled : t.lorePlanKeepEnabled)}</option>
+      <option value="enable" ${resolution.disabled === false ? 'selected' : ''}>${esc(t.lorePlanEnabled)}</option>
+      <option value="disable" ${resolution.disabled === true ? 'selected' : ''}>${esc(t.lorePlanDisabled)}</option>
+    </select>
+  </label>
+</div>` : ''}`;
+}
+
+function loreCard(entry, i, check, options, proposal = false) {
+    const { t, esc, fmt, dis, plan } = options;
+    const id = `${proposal ? 'loreProposal' : 'lore'}:${i}`;
+    const row = proposal ? null : plan?.operations[i];
+    return `
+<details class="pw-lore-entry" data-lore-card="${id}" ${i === 0 ? 'open' : ''}>
+  <summary><strong>${esc(entry.title || t.loreUntitled)}</strong>
+    ${row ? `<span data-lore-status-label="${i}">${esc(t[PLAN_STATUS[row.action]])}</span>` : ''}
+  </summary>
+  <label class="pw-field">${esc(t.loreEntryTitle)}
+    <input class="text_pole" data-field="${id}:title" value="${esc(entry.title)}" ${dis}>
+  </label>
+  ${keyEditor(entry, id, options)}
+  <label class="pw-field">${esc(t.loreEntryContent)}
+    <textarea class="text_pole" rows="4" data-field="${id}:content" ${dis}>${esc(entry.content)}</textarea>
+  </label>
+  <div data-lore-check="${id}">${loreCheckMarkup(check, { t, esc, fmt })}</div>
+  ${row ? `${targetControls(i, row, options)}
+    <div data-lore-plan-status="${i}">${lorePlanStatusMarkup(row, options)}</div>` : ''}
+  ${proposal
+      ? `<button class="menu_button" data-act="loreAdd:${i}" ${dis || (check.errors.length || !entry.title.trim() || !entry.content.trim() ? 'disabled' : '')}>${esc(loreAddLabel(check, t))}</button>`
+      : `<button class="menu_button" data-act="loreRemove:${i}" ${dis}>${esc(t.loreRemove)}</button>`}
+</details>`;
+}
+
+export function lorePlanLabel(row, t) {
+    return t[PLAN_STATUS[row.action]];
 }
 
 function languagePicker({ keywordLanguage, customKeywordLanguage, autoLanguage, t, esc, fmt, dis }) {
@@ -62,23 +177,34 @@ ${keywordLanguage === 'custom' ? `
 </label>` : ''}`;
 }
 
-function loreProposal(entry, i, check, { t, esc, fmt, dis }) {
+function reviewHeader({ entries, review, plan, reviewStale, sharedSource, t, esc, fmt, dis }) {
+    if (!entries.length) return '';
     return `
-<div class="pw-lore-entry">
-  <strong>${esc(entry.title)}</strong>
-  ${keyEditor(entry, `loreProposal:${i}`, { t, esc, dis })}
-  <div data-lore-check="loreProposal:${i}">${loreCheckMarkup(check, { t, esc, fmt })}</div>
-  <div class="pw-hint">${esc(entry.content).replace(/\n/g, '<br>')}</div>
-  <button class="menu_button" data-act="loreAdd:${i}" ${dis || (check.errors.length ? 'disabled' : '')}>${esc(loreAddLabel(check, t))}</button>
+<div class="pw-lore-review">
+  <button class="menu_button" data-act="loreReview" ${dis || (review?.status === 'loading' ? 'disabled' : '')}>${esc(t.loreReviewOpen)}</button>
+  ${reviewStale ? `<div class="pw-hint">${esc(t.loreReviewStale)}</div>` : ''}
+  ${review?.status === 'loading' ? `<div class="pw-hint" role="status">${esc(t.loreBookCheck_loading)}</div>` : ''}
+  ${review?.status === 'failed' ? `<div class="pw-hint" role="alert">${esc(review.error)}</div>` : ''}
+  ${sharedSource && review ? `
+    <label class="pw-field">${esc(t.lorePlanTarget)}
+      <select class="text_pole" data-field="loreSharedChoice" ${dis || (review.status === 'loading' ? 'disabled' : '')}>
+        <option value="">${esc(t.loreReviewChooseBook)}</option>
+        <option value="copy" ${review.sharedChoice === 'copy' ? 'selected' : ''}>${esc(fmt(t.loreReviewCopy, { book: review.copyBook }))}</option>
+        <option value="update-shared" ${review.sharedChoice === 'update-shared' ? 'selected' : ''}>${esc(fmt(t.loreReviewShared, { book: sharedSource }))}</option>
+      </select>
+    </label>` : ''}
+  <div data-lore-plan-summary>${plan ? loreReviewSummaryMarkup(plan, { t, esc, fmt, dis }) : ''}</div>
 </div>`;
 }
 
 export function renderLoreStep(options) {
-    const { entries, proposals, loreOn, bookName, seedBook, sharedSource, checks, bookStatus, canCheckBook, t, esc, fmt, dis } = options;
+    const { entries, proposals, loreOn, persona, bookName, seedBook, sharedSource, checks, bookStatus, canCheckBook, t, esc, fmt, dis } = options;
     return `
 <label class="pw-check"><input type="checkbox" data-field="loreOn" ${loreOn ? 'checked' : ''}> ${esc(t.loreToggle)}</label>
 ${loreOn ? `
-<div class="pw-hint">${esc(fmt(t.loreHint, { name: bookName }))}</div>
+<div class="pw-hint">${esc(fmt(t.loreReviewPerson, { name: persona }))}</div>
+<div class="pw-hint">${esc(fmt(t.loreReviewBook, { book: bookName }))}</div>
+<div class="pw-hint">${esc(t.loreReviewKeepPersona)}</div>
 ${seedBook ? `<small class="pw-hint">${esc(fmt(t.branchLore, { book: seedBook }))}</small>` : ''}
 ${sharedSource ? `<small class="pw-hint">${esc(fmt(t.loreSharedChoiceNeeded, { source: sharedSource, book: bookName }))}</small>` : ''}
 ${languagePicker(options)}
@@ -86,7 +212,8 @@ ${canCheckBook ? `<button class="menu_button" data-act="loreCheckBook" ${dis || 
 ${bookStatus ? `<div class="pw-hint" role="status">${esc(t['loreBookCheck_' + bookStatus])}</div>` : ''}
 <div class="pw-hint" data-lore-thai-limit ${checks.limitedThaiCheck ? '' : 'hidden'}>${esc(t.loreThaiCheckLimited)}</div>
 <button class="menu_button" data-act="loreGen" ${dis}><i class="fa-solid fa-book"></i> ${esc(t.loreGenerate)}</button>
-${entries.map((entry, i) => loreEditor(entry, i, checks.entries[i], options)).join('')}
+${reviewHeader(options)}
+${entries.map((entry, i) => loreCard(entry, i, checks.entries[i], options)).join('')}
 ${proposals.length ? `<strong>${esc(t.loreProposals)}</strong>
-${proposals.map((entry, i) => loreProposal(entry, i, checks.entries[entries.length + i], options)).join('')}` : ''}` : ''}`;
+${proposals.map((entry, i) => loreCard(entry, i, checks.entries[entries.length + i], options, true)).join('')}` : ''}` : ''}`;
 }

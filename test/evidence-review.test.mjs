@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 import * as core from '../core.js';
 import * as prompts from '../prompts.js';
 import * as lorePlan from '../lore-plan.js';
-import { loreAddLabel, loreCheckMarkup, renderLoreStep } from '../lore-ui.js';
+import { loreAddLabel, loreCheckMarkup, lorePlanLabel, lorePlanStatusMarkup, loreReviewSummaryMarkup, renderLoreStep } from '../lore-ui.js';
 import { detectTruncation, ThinkingOnly } from '../api.js';
 import { STRINGS, fmt, resolveUiLang } from '../i18n.js';
 
@@ -46,7 +46,7 @@ function harness({
     let boot;
     const ctx = {
         extensionUrl: new URL('../index.js', import.meta.url).href,
-        URL, structuredClone, core, SECTION_KEYS: core.SECTION_KEYS, prompts, lorePlan, renderLoreStep, loreAddLabel, loreCheckMarkup, STRINGS, fmt, resolveUiLang, chat,
+        URL, structuredClone, core, SECTION_KEYS: core.SECTION_KEYS, prompts, lorePlan, renderLoreStep, loreAddLabel, loreCheckMarkup, lorePlanLabel, lorePlanStatusMarkup, loreReviewSummaryMarkup, STRINGS, fmt, resolveUiLang, chat,
         characters, this_chid, name1: 'Mira', name2: 'Ren', user_avatar: 'avatar-a',
         power_user: {
             personas: { 'avatar-a': 'Mira', 'avatar-b': 'Mira' },
@@ -140,7 +140,7 @@ function harness({
         state.evolveKind = kind === 'evolve' ? 'adjust' : 'grow';
         return requestEvidenceReview(kind);
     };
-    const change = (field, value) => onChange({ target: { dataset: { field }, value } });
+    const change = (field, value) => onChange({ target: { dataset: { field }, value, checked: Boolean(value) } });
     const emit = event => listeners.get(event)();
     const input = (field, value) => onInput({ target: { dataset: { field }, value } });
     return { ctx, state, click, review, calls, overlay, change, emit, input, requests, writes, bookReads, store, loreDestination, readLoreSnapshot, stageLoreMerge };
@@ -815,4 +815,129 @@ test('Save shows key-validation errors before reading a new or shared lorebook',
             assert.deepEqual(app.writes, []);
         }
     }
+});
+
+test('PW-12E/S01: Step 4 reviews explicit UID changes and Undo only resets the draft', async () => {
+    const app = harness({
+        activeLorebook: linkedLorebook, worldBooks: { [linkedLorebook]: manualLore },
+        draft: { target: 'active', loreOn: true, sections: seed, lore: [loreEdit] },
+    });
+    app.click('loreReview');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.overlay.innerHTML, /Persona: Mira/);
+    assert.match(app.overlay.innerHTML, /Destination lorebook: บันทึกของมาลี/);
+    assert.match(app.overlay.innerHTML, /UID 9 · The offer · Disabled/);
+    assert.match(app.overlay.innerHTML, /Needs review 1/);
+    app.click('loreReviewConfirm');
+    assert.equal(app.state.loreReview.signature, '');
+
+    app.change('loreResolution:0:action', 'uid:7');
+    assert.match(app.overlay.innerHTML, /Choose which fields to update/);
+    app.change('loreResolution:0:field:content', true);
+    app.change('loreResolution:0:removePrimary:1', true);
+    assert.match(app.overlay.innerHTML, /Before: Original account/);
+    assert.match(app.overlay.innerHTML, /After: Updated account/);
+    assert.match(app.overlay.innerHTML, /Keys removed: hand-added/);
+    assert.match(app.overlay.innerHTML, /Keys added: None/);
+    assert.match(app.overlay.innerHTML, /Update 1/);
+    app.click('loreReviewConfirm');
+    assert.match(app.overlay.innerHTML, /Review confirmed in this draft/);
+    assert.deepEqual(app.bookReads, [linkedLorebook]);
+    assert.deepEqual(app.writes, []);
+    assert.deepEqual(app.calls, []);
+
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.state.lastError, /requires the next save update/);
+    assert.deepEqual(app.writes, []);
+    app.click('loreRemove:0');
+    app.click('undo');
+    assert.equal(app.state.lore[0].title, 'The offer');
+    assert.equal(app.state.loreReview.signature, '');
+    assert.deepEqual(app.writes, []);
+});
+
+test('PW-12E/B05: explicitly skip an invalid row and preserve unedited plain Persona text', async () => {
+    const app = harness({
+        activeLorebook: '',
+        draft: { target: 'active', loreOn: true, lore: [
+            { ...loreEdit, title: 'Incomplete', primary: [] },
+            { ...loreEdit, title: 'An accepted entry', primary: ['ledger'] },
+        ] },
+    });
+    const original = '  I run the shop.\r\n\r\nTrade stays in the family.  ';
+    app.ctx.power_user.persona_description = original;
+    app.click('loreReview');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.overlay.innerHTML, /Add 1 · Update 0 · Skip 0 · Needs review 1/);
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.state.lastError, /Review and confirm/);
+    assert.deepEqual(app.writes, []);
+    app.change('loreResolution:0:action', 'skip');
+    assert.match(app.overlay.innerHTML, /Add 1 · Update 0 · Skip 1 · Needs review 0/);
+    app.click('loreReviewConfirm');
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.state.lastError, '');
+    assert.equal(app.writes[0].data.entries[0].comment, 'An accepted entry');
+    assert.equal(Object.keys(app.writes[0].data.entries).length, 1);
+    assert.equal(app.ctx.power_user.persona_description, original);
+    assert.equal(app.ctx.power_user.persona_descriptions['avatar-a'].description, original);
+    assert.equal(app.state.lore[0].title, 'Incomplete');
+
+    // Turning Lorebook off still lets the author explicitly edit and save the Persona.
+    app.change('loreOn', false);
+    app.input('sec:core', 'I moved the shop.');
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.ctx.power_user.persona_description, core.assemblePersona({ core: 'I moved the shop.' }, 'en'));
+    assert.equal(app.writes.length, 1);
+});
+
+test('PW-12E/B04: selecting a shared-book copy is explicit and changing it clears confirmation', async () => {
+    const app = harness({
+        activeLorebook: linkedLorebook, otherLorebook: linkedLorebook, worldBooks: { [linkedLorebook]: manualLore },
+        draft: { target: 'active', loreOn: true, sections: seed, lore: [
+            { title: 'The ferry', primary: ['river crossing'], content: 'Travelers take the morning ferry.' },
+        ] },
+    });
+    app.click('loreReview');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.overlay.innerHTML, /Choose a lorebook/);
+    assert.match(app.overlay.innerHTML, /Use a copy: บันทึกของมาลี 2/);
+    app.click('loreReviewConfirm');
+    assert.equal(app.state.loreReview.signature, '');
+
+    app.change('loreSharedChoice', 'copy');
+    await new Promise(resolve => setImmediate(resolve));
+    app.click('loreReviewConfirm');
+    assert.match(app.overlay.innerHTML, /Review confirmed in this draft/);
+    assert.equal(app.state.loreReview.snapshot.book, linkedLorebook + ' 2');
+    app.change('loreSharedChoice', 'update-shared');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.state.loreReview.snapshot.book, linkedLorebook);
+    assert.equal(app.state.loreReview.signature, '');
+    assert.deepEqual(app.writes, []);
+    assert.deepEqual(app.calls, []);
+});
+
+test('PW-12E: edits and persona switches invalidate an earlier review', async () => {
+    const app = harness({ activeLorebook: '', draft: { target: 'active', loreOn: true, sections: seed, lore: [loreEdit] } });
+    app.click('loreReview');
+    await new Promise(resolve => setImmediate(resolve));
+    app.click('loreReviewConfirm');
+    assert.ok(app.state.loreReview.signature);
+
+    app.input('lore:0:content', 'An edited account.');
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.state.lastError, /Review and confirm/);
+    assert.deepEqual(app.writes, []);
+    app.click('loreReviewConfirm');
+    app.ctx.user_avatar = 'avatar-b';
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.state.lastError, /Review and confirm/);
+    assert.deepEqual(app.writes, []);
 });

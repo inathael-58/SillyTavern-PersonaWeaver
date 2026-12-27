@@ -79,7 +79,7 @@ Every layer has its own rewrite button. Text you already wrote in a layer is tre
 
 If the chat, source persona or draft changes while a proposal is pending, review the current context and ask for a fresh proposal.
 
-**Lorebook (optional).** Add extra details that appear when their keywords come up in chat. The always-on persona sheet stays intact. Weaver uses the lorebook attached to the active persona. For a new book, it suggests `PW - <persona name>` and adds a number if that name is taken. Saving skips identical entries. Matches with different details and shared books need review before writing.
+**Lorebook (optional).** Add extra details that appear when their keywords come up in chat. The always-on persona sheet stays intact. Weaver uses the lorebook attached to the active persona. For a new book, it suggests `PW - <persona name>` and adds a number if that name is taken. Saving skips identical entries. In Step 4, open *Review lore changes* to see the destination, choose an entry by UID, check the before and after values and explicitly skip entries. Confirming keeps the plan in the draft. Saving can add unambiguous entries and skip unchanged entries. Applying approved updates, shared-book choices and secondary conditions follows in the next save update.
 
 ## Notes
 
