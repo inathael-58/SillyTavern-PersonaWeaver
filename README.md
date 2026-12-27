@@ -36,7 +36,9 @@ The persona is in the prompt on every turn, so Weaver writes to a budget:
 | Standard | ~480 tokens | 3 | 4 | 3 | 4 |
 | Rich | ~760 tokens | 4 | 5 | 4 | 5 |
 
-The model is told the budget and per-block word limits, asked never to repeat a fact across blocks, and the line counts are cut to size on its output too. The token count at the bottom shows `used / budget`; when it is over, **Condense** (the compress button) rewrites the filled layers down to the budget in one request, keeping the facts. Evolve (Adjust) may replace what is no longer true but must not grow a layer; Evolve (Grow a new stage) writes to a larger size on purpose.
+The model is told the budget and per-block word limits, asked never to repeat a fact across blocks, and Weaver checks the returned layers against their line limits. The token count at the bottom shows `used / budget`; when it is over, **Condense** (the compress button) rewrites the filled layers down to the budget in one request, keeping the facts. Evolve (Adjust) may replace what is no longer true but must not grow a layer; Evolve (Grow a new stage) writes to a larger size on purpose.
+
+**Creative freedom** controls how much the model can add at any size. **Open** keeps the focus on present motives and leaves room for the story to develop. **Balanced** is the default and allows enough past detail to explain current choices. **Defined** gives the model more room to develop past commitments, beliefs and ties to the world. All three keep facts you've established and leave future decisions to you. The selector sits next to Size. Choose **Open** for more room to discover the persona in play, or **Defined** for a more developed starting point.
 
 ## What it does
 
@@ -56,7 +58,7 @@ Every suggested name **means something**: each comes as *name, meaning, gimmick*
 |---|---|
 | Core | Who they are, what they want now |
 | Appearance | What others see first, plus one detail they remember (a scar, a scent, a way of standing) |
-| Inner conflict | Contradictions written as pairs (wants X / needs Y, says A / means B) |
+| Inner conflict | Competing motives or ways of coping, when the persona supports them |
 | Voice | Rhythm, habits, what they never say |
 | Voice samples | Short lines of dialogue in different moods (angry, tender, deflecting…) |
 | What each knows | Secrets and blind spots between `{{user}}` and `{{char}}` |
@@ -70,10 +72,12 @@ Every layer has its own rewrite button. Text you already wrote in a layer is tre
 
 **Mine from chat.** Reads your own messages in the current chat, measures how you actually write (median length, question and ellipsis habits, quoted speech, `*action*` markup), then builds Voice, Samples and Rules from your real lines. Impersonate then sounds like you.
 
-**Evolve** has two kinds:
+**Evolve** shows a before-and-after review with the source lines that support each proposal. A **Moment** provides context. To choose a **Pattern** you recognize, tap *Accept as a change*. You can tap it again to withdraw it. You can choose supported **Change** layers one at a time or use *Select all Change layers*. Review what the source actually establishes before applying.
 
-- **Adjust.** After an arc, reads the recent story and proposes the smallest changes the persona needs. You see before and after for each changed layer and accept or skip each one.
-- **Grow a new stage.** For a persona you kept light on purpose, to stay free while the story found its shape. Once it has a direction, Grow writes the *next stage of the same person*: more detail where the story took them, the rest left as open as before. Grow from the active persona (as saved, even plain text) or the sheet in the editor. Say what has grown (*her bond with the swordmaster*, *the curse she now knows she carries*) or leave it empty and the AI finds the thread in the story. The new sheet is written one size up by default (Lean → Standard → Rich; you can pick), quotes the player's own lines where they fit, and comes with a short **stage title** and a note on what grew and which moment caused it. You see before and after per layer, then *Open as a new persona*: it lands in the Weave tab with the **same name**, for you to read, edit and create. Nothing is saved until you press *Create persona*, and the original persona is never touched. The new persona gets the stage title as its persona title (that is how the two tell apart in the persona list) and a copy of the original's avatar. Without new lore entries it keeps the original's lorebook; with them, it gets its own book `PW - <name> (<stage>)`, starting from a copy of the original's entries.
+- **Adjust.** Reads the recent story and proposes small revisions. Choose the layers you want and press *Apply to draft*. Undo restores the draft in one step. To keep playing with the current persona as saved, discard the proposal.
+- **Grow a new stage.** Start from the active persona or the editor. Use recent chat, describe a change in your own words, or do both. Grow defaults to one size up (Lean → Standard → Rich), with room for the changes you select. Edit the stage title and press *Open as a new persona* to review the new draft in Weave under the same name. It contains the original layers with your selected changes. *Create persona* saves the new stage with a copy of the source avatar when one is available. It can share the source lorebook or get its own `PW - <name> (<stage>)` book, seeded from the source when you add entries.
+
+If the chat, source persona or draft changes while a proposal is pending, review the current context and ask for a fresh proposal.
 
 **Lorebook split.** Moves backstory episodes and secrets out of the always-on persona into keyword-triggered entries, saves them as a lorebook named `PW - <persona name>` and attaches it to the persona. Saving again updates entries with the same title instead of duplicating them.
 
