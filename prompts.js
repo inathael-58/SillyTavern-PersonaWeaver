@@ -662,7 +662,7 @@ export function buildGrowPrompt({ freedom, lang, size, name, sections, transcrip
 }
 
 /** Lore: expand supported detail in optional keyword-triggered entries. */
-export function buildLorePrompt({ freedom, lang, size, name, notes, sections, charCard, premise, gender, pronouns, nameInfo, cadenceCtx = null }) {
+export function buildLorePrompt({ freedom, lang, size, name, notes, sections, charCard, premise, gender, pronouns, nameInfo, cadenceCtx = null, keywordLanguage }) {
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
     const words = { lean: '30-70', standard: '40-90', rich: '50-120' }[size] ?? '30-70';
     const hasPremise = Boolean(String(premise ?? '').trim());
@@ -683,9 +683,11 @@ export function buildLorePrompt({ freedom, lang, size, name, notes, sections, ch
         + (hasPremise
             ? 'Every entry must grow directly out of the PREMISE and the sheet. Use established places, objects, people, customs or limits that matter to the concept. An entry that would still make sense for a different persona is wrong; replace it.\n'
             : 'Draw on what the notes and sheet establish: places, objects, routines or past episodes the author established. An entry that would make sense for any persona is wrong; replace it.\n')
-        + `Each entry: a short title; 2-5 trigger keys (words or phrases likely to appear in the chat when this matters, in the chat's language, include name variants); ${words} words of dense content in third person about [[user]]. Build on what the ${hasPremise ? 'premise, ' : ''}notes and sheet establish; add only details that follow from them.\n\n`
-        + 'Output exactly this format and nothing else, one header line then the content, for every entry:\n'
-        + '@@ENTRY | Title | key one, key two, key three\n(content)\n\nIf you have no suitable entries, output only @@NONE.',
+        + `Choose the scene where each fact would help first. Then propose phrases a player would actually say in that scene. Write the trigger keys in ${maskMacros(keywordLanguage || (lang === 'th' ? 'Thai' : 'English'))}. Preserve established spellings of proper names. Write the title and content in the content language.\n`
+        + 'Use 1–8 literal primary keys, comma separated. Add 1–8 secondary keys only when at least one is needed along with a primary key. Do not use regex or put commas or pipes inside keys. Keep private GM information out of the title, keys and content.\n'
+        + `Give each entry a short title and ${words} words in third person about [[user]]. Describe established details or past events. Leave future choices and outcomes open.\n\n`
+        + 'Output exactly this format and nothing else. Omit the @@AND_ANY line entirely when secondary keys are unnecessary:\n'
+        + '@@ENTRY | Title | primary key one, primary key two\n@@AND_ANY | secondary key one\n(content)\n\nIf you have no suitable entries, output only @@NONE.',
     );
     return { systemPrompt: systemFor(lang, freedom, 'lore'), prompt: parts.join('\n\n') };
 }
