@@ -794,3 +794,25 @@ test('S04: stage primary and AND ANY entries with host UIDs and explicitly enabl
     assert.equal(snapshot.data.entries[9].disable, true);
     assert.deepEqual(app.writes, []);
 });
+
+test('Save shows key-validation errors before reading a new or shared lorebook', async () => {
+    for (const shared of [false, true]) {
+        for (const [primary, pattern] of [
+            [[], /Enter at least one primary key/],
+            [['/ledger/i'], /Use a literal phrase/],
+            [['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'], /eight keys or fewer/],
+        ]) {
+            const draft = { target: 'active', loreOn: true, sections: seed,
+                lore: [{ ...loreEdit, primary }] };
+            const app = harness(shared ? {
+                draft, activeLorebook: linkedLorebook, otherLorebook: linkedLorebook,
+                worldBooks: { [linkedLorebook]: manualLore },
+            } : { draft, activeLorebook: '' });
+            app.click('save');
+            await new Promise(resolve => setImmediate(resolve));
+            assert.match(app.state.lastError, pattern);
+            assert.deepEqual(app.bookReads, []);
+            assert.deepEqual(app.writes, []);
+        }
+    }
+});

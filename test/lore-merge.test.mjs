@@ -82,3 +82,43 @@ test('S05: never plan to create when a previously linked source failed to load',
     const missing = { ...snapshot, data: null };
     assert.equal(planLoreMerge(missing, [proposal()], [{ action: 'create' }]).operations[0].reason, 'missing-source');
 });
+
+test('S02: apply caps only to changed key lists and preserve large manual groups', () => {
+    const manual = Array.from({ length: 9 }, (_, i) => `manual key ${i + 1}`);
+    const plan = (entry, row, fields) => planLoreMerge({
+        ...snapshot, data: { entries: { 7: { ...snapshot.data.entries[7], ...entry } } },
+    }, [row], [{ action: 'update', book: 'Journal', uid: 7, fields }]).operations[0];
+
+    const withSecondary = plan({ key: manual },
+        proposal({ logic: 'and_any', secondary: ['debt'] }), ['logic', 'secondary']);
+    assert.equal(withSecondary.action, 'update');
+    assert.deepEqual(withSecondary.patch, { keysecondary: ['debt'], selective: true, selectiveLogic: 0 });
+
+    const withPrimary = plan({ keysecondary: manual, selective: true },
+        proposal({ logic: 'and_any', secondary: ['debt'] }), ['primary']);
+    assert.equal(withPrimary.action, 'update');
+    assert.deepEqual(withPrimary.patch.key, ['ledger', 'my key', '/old/i', 'shipments']);
+    assert.equal(Object.hasOwn(withPrimary.patch, 'keysecondary'), false);
+
+    const overCapPrimary = plan({ key: manual }, proposal(), ['primary']);
+    assert.equal(overCapPrimary.reason, 'invalid-key-patch');
+    const overCapSecondary = plan({ keysecondary: manual, selective: true },
+        proposal({ logic: 'and_any', secondary: ['debt'] }), ['secondary']);
+    assert.equal(overCapSecondary.reason, 'invalid-key-patch');
+});
+
+test('S02: match padded existing keys for deduplication and explicit removal', () => {
+    const key = [' ledger ', ' hand-added ', ' /old/i '];
+    const old = { ...snapshot, data: { entries: { 7: { ...snapshot.data.entries[7], key } } } };
+    const approve = { action: 'update', book: 'Journal', uid: 7, fields: ['primary'] };
+
+    const added = planLoreMerge(old, [proposal()], [approve]).operations[0];
+    assert.deepEqual(added.patch.key, [...key, 'shipments']);
+    assert.deepEqual(added.diff[0].added, ['shipments']);
+    assert.deepEqual(added.diff[0].removed, []);
+
+    const removed = planLoreMerge(old, [proposal()], [{ ...approve, removePrimary: ['Ledger', '/old/i'] }]).operations[0];
+    assert.deepEqual(removed.patch.key, [' hand-added ', ' /old/i ', 'shipments']);
+    assert.deepEqual(removed.diff[0].removed, [' ledger ']);
+    assert.deepEqual(old.data.entries[7].key, key);
+});

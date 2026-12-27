@@ -346,11 +346,12 @@ function isCandidate(entry, fields, proposedProse) {
 }
 
 function keyPatch(oldKeys, proposedKeys, explicitRemovals) {
-    const removals = new Set(normalizeKeys(explicitRemovals).map(foldedKey));
-    const kept = oldKeys.filter(key => isRegexKey(key) || !removals.has(foldedKey(key)));
-    const ids = new Set(kept.map(foldedKey));
+    const keyId = key => foldedKey(String(key ?? '').trim());
+    const removals = new Set(normalizeKeys(explicitRemovals).map(keyId));
+    const kept = oldKeys.filter(key => isRegexKey(String(key ?? '').trim()) || !removals.has(keyId(key)));
+    const ids = new Set(kept.map(keyId));
     // An explicitly removed key stays removed even if it appears in the proposal.
-    const added = proposedKeys.filter(key => !ids.has(foldedKey(key)) && !removals.has(foldedKey(key)));
+    const added = proposedKeys.filter(key => !ids.has(keyId(key)) && !removals.has(keyId(key)));
     return [...kept, ...added];
 }
 
@@ -375,7 +376,8 @@ function approvedPatch(entry, fields, resolution) {
         const updated = { ...entry, ...changed };
         const primary = normalizeKeys(updated.key);
         const secondary = normalizeKeys(updated.keysecondary);
-        if (!primary.length || primary.length > 8 || secondary.length > 8) return null;
+        if ('key' in changed && (!primary.length || primary.length > 8)) return null;
+        if ('keysecondary' in changed && secondary.length > 8) return null;
         if ((approved.has('secondary') || approved.has('logic')) && Boolean(secondary.length) !== Boolean(updated.selective)) return null;
     }
     return changed;
