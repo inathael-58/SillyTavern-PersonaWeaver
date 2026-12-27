@@ -109,7 +109,7 @@ const state = {
     loreDataChanges: null,
     pendingLoreWrite: null,
     lastLoreSaveKey: '',
-    pendingPersonaCreate: false,
+    pendingPersonaCreates: new Map(),
     saving: false,
     selectAfter: true,
     msgCount: DEFAULTS.messages,
@@ -808,7 +808,8 @@ function loreNameExists(names, name) {
 async function readPersistedLore(book) {
     const data = await readHostJSON('/api/worldinfo/get', { name: book });
     const names = await readLoreNames();
-    if (!names.includes(book)) return { data: null, names };
+    const normalizedBook = book.normalize('NFC');
+    if (!names.some(name => name.normalize('NFC') === normalizedBook)) return { data: null, names };
     if (!data?.entries || typeof data.entries !== 'object' || Array.isArray(data.entries)) {
         throw new Error('Invalid World Info data');
     }
@@ -847,6 +848,12 @@ function currentLoreReview() {
 
 async function openLoreReview(sharedChoice = '') {
     if (state.busy || !state.loreOn || !state.lore.length) return;
+    const pending = state.pendingLoreWrite;
+    if (pending?.inFlight) {
+        state.lastError = fmt(ui().loreWriteUncertain, { book: pending.destination.book });
+        render();
+        return;
+    }
     const base = loreDestination();
     const review = {
         anchor: loreReviewAnchor(base), destination: loreDestination(sharedChoice), copyBook: base.book,
@@ -861,6 +868,15 @@ async function openLoreReview(sharedChoice = '') {
         review.destination = loreDestination(sharedChoice, names);
         review.copyBook = loreDestination(undefined, names).book;
         review.snapshot = await readLoreSnapshot(review.destination);
+        if (currentLoreReview() !== review) return;
+        // Discard the old staged payload only after a fresh server snapshot is available.
+        if (pending && state.pendingLoreWrite === pending && !pending.inFlight) {
+            if (pending.destination.book !== review.destination.book) {
+                review.earlierBook = pending.destination.book;
+            }
+            state.pendingLoreWrite = null;
+            state.lastError = '';
+        }
         review.status = 'ready';
     } catch (error) {
         review.status = 'failed';
@@ -1241,6 +1257,7 @@ function openGrown() {
     state.lore = [];
     state.loreProposals = [];
     state.loreReview = null;
+    if (!state.pendingLoreWrite?.inFlight) state.pendingLoreWrite = null;
     setDraftSize(g.size);
     state.grow = null;
     state.mode = 'weave';
@@ -1463,17 +1480,23 @@ async function updateActivePersona(text, book) {
     await verifyPersonaSave(avatar, text, d.lorebook ?? '');
 }
 
+function personaCreationKey(name, branch) {
+    const normalize = text => String(text ?? '').trim().normalize('NFC').toLowerCase();
+    return JSON.stringify([normalize(name), normalize(branch?.title), branch?.fromAvatar ?? '']);
+}
+
 /**
  * Create a persona. With `branch`, it grows out of another one: the stage title goes into the
  * persona's title (two personas share the name, the title tells them apart) and the avatar is copied.
  */
-async function createNewPersona(name, text, book, branch, key) {
+async function createNewPersona(name, text, book, branch, key, creation) {
     const ctx = getContext();
     let cmd = `/persona-create name="${slashEscape(name)}" select=false`;
     if (branch?.title) cmd += ` title="${slashEscape(branch.title)}"`;
     if (branch?.fromAvatar && power_user.personas?.[branch.fromAvatar]) {
         cmd += ` avatar="${slashEscape(`User Avatars/${branch.fromAvatar}`)}" avatarPromptResize=false`;
     }
+    state.pendingPersonaCreates.set(creation.key, { book: creation.verifiedBook });
     const result = await withSaveDeadline(
         ctx.executeSlashCommandsWithOptions(cmd, { handleParserErrors: true, handleExecutionErrors: true }),
         ui().lorePersonaCreateUncertain,
@@ -1500,14 +1523,16 @@ async function save() {
     try {
         await run(async () => {
             const t = ui();
-            if (state.target === 'new' && state.pendingPersonaCreate) {
-                const book = state.pendingLoreWrite?.verified ? state.pendingLoreWrite.destination.book : '';
-                throw new Error(book ? fmt(t.loreSavePartial, { book, stage: t.lorePersonaCreateUncertain }) : t.lorePersonaCreateUncertain);
-            }
             if (state.target === 'new' && !state.name.trim()) throw new Error(t.needName);
             if (state.target === 'active' && !hasActivePersona()) throw new Error(t.noActive);
 
             const name = personaName();
+            const creationKey = state.target === 'new' ? personaCreationKey(name, state.branch) : null;
+            const pending = state.pendingPersonaCreates.get(creationKey);
+            if (pending) {
+                const { book } = pending;
+                throw new Error(book ? fmt(t.loreSavePartial, { book, stage: t.lorePersonaCreateUncertain }) : t.lorePersonaCreateUncertain);
+            }
             const activeText = state.target === 'active' ? String(power_user.persona_description ?? '') : '';
             const preserveText = activeText.trim() && (!hasSections()
                 || !core.changedKeys(core.parsePersona(activeText), state.sections).length);
@@ -1522,22 +1547,30 @@ async function save() {
             const avatar = user_avatar;
             try {
                 requireSaveContext(key);
+            } catch (error) {
+                if (saved) throw new Error(fmt(t.loreSavePartial, { book, stage: t.loreLinkStage }));
+                throw error;
+            }
+
+            try {
                 if (active) {
                     await updateActivePersona(text, book);
                     try { await eventSource.emit(event_types.PERSONA_UPDATED, avatar); } catch { /* optional */ }
                     toastr.success(fmt(t.updatedOk, { name }), t.title);
                 } else {
                     const branch = state.branch;
-                    state.pendingPersonaCreate = true;
-                    await createNewPersona(name, text, book || branch?.lorebook || '', branch, key);
-                    state.pendingPersonaCreate = false;
+                    await createNewPersona(name, text, book || branch?.lorebook || '', branch, key, {
+                        key: creationKey, verifiedBook: book,
+                    });
+                    state.pendingPersonaCreates.delete(creationKey);
                     toastr.success(fmt(branch ? t.growSaved : t.createdOk, { name, title: branch?.title || t.growDefaultTitle }), t.title);
                     state.branch = null;
                 }
             } catch (error) {
-                const stage = active ? t.lorePersonaStage : t.lorePersonaCreateUncertain;
+                const attemptedCreation = state.pendingPersonaCreates.has(creationKey);
+                const stage = active ? t.lorePersonaStage : attemptedCreation ? t.lorePersonaCreateUncertain : t.loreLinkStage;
                 if (saved) throw new Error(fmt(t.loreSavePartial, { book, stage }));
-                throw active ? error : new Error(stage);
+                throw attemptedCreation ? new Error(stage) : error;
             }
             if (saved) {
                 state.pendingLoreWrite = null;

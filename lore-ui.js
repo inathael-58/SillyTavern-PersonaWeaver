@@ -212,6 +212,7 @@ function reviewHeader({ entries, review, plan, reviewStale, sharedSource, dataCh
         <option value="update-shared" ${review.sharedChoice === 'update-shared' ? 'selected' : ''}>${esc(fmt(t.loreReviewShared, { book: sharedSource }))}</option>
       </select>
     </label>` : ''}
+  ${review?.earlierBook ? `<div class="pw-hint" role="status">${esc(fmt(t.loreReviewEarlierBook, { book: review.earlierBook }))}</div>` : ''}
   ${dataChanges?.changes.length ? changedLoreMarkup(dataChanges, { t, esc, fmt }) : ''}
   <div data-lore-plan-summary>${plan ? loreReviewSummaryMarkup(plan, { t, esc, fmt, dis }) : ''}</div>
 </div>`;
