@@ -33,7 +33,7 @@ import { SECTION_KEYS } from './core.js';
 import { STRINGS, fmt, resolveUiLang } from './i18n.js';
 import * as prompts from './prompts.js';
 import * as lorePlan from './lore-plan.js';
-import { renderLoreStep } from './lore-ui.js';
+import { loreAddLabel, loreCheckMarkup, renderLoreStep } from './lore-ui.js';
 
 const MODULE = 'persona_weaver';
 const VERSION = '0.10.0'; // keep in sync with manifest.json
@@ -102,6 +102,7 @@ const state = {
     loreOn: false,
     lore: [],
     loreProposals: [],
+    loreBookCheck: null,
     selectAfter: true,
     msgCount: DEFAULTS.messages,
     freedom: DEFAULTS.freedom,
@@ -750,8 +751,73 @@ async function generateLore() {
     });
 }
 
+function loreDestination() {
+    const book = state.target === 'new' ? bookNameFor(personaName()) : core.loreBookName(personaName());
+    const seedBook = state.target === 'new' ? state.branch?.lorebook : '';
+    const known = Array.isArray(world_names) ? world_names : [];
+    const source = known.includes(book) ? book : known.includes(seedBook) ? seedBook : '';
+    return { book, seedBook, source };
+}
+
+function loreChecks(source) {
+    const snapshot = state.loreBookCheck;
+    return lorePlan.checkLoreKeys([...state.lore, ...state.loreProposals], {
+        names: [personaName(), name1, currentCharName()],
+        texts: [state.notes, state.premise, ...Object.values(state.sections)],
+        bookEntries: snapshot && snapshot.source === source ? snapshot.entries : [],
+    });
+}
+
+async function checkLorebookKeys() {
+    const { source } = loreDestination();
+    if (state.busy || !state.loreOn || !source) return;
+    const snapshot = { source, status: 'loading', entries: [] };
+    state.loreBookCheck = snapshot;
+    render();
+    try {
+        const data = await loadWorldInfo(source);
+        if (!data?.entries) throw new Error('Missing lorebook data');
+        snapshot.entries = Object.values(data.entries).filter(Boolean).map(entry => ({
+            title: String(entry.comment ?? ''),
+            primary: lorePlan.normalizeKeys(entry.key),
+            secondary: lorePlan.normalizeKeys(entry.keysecondary),
+        }));
+        snapshot.status = 'ready';
+    } catch {
+        snapshot.status = 'failed';
+    }
+    if (state.loreBookCheck === snapshot) render();
+}
+
+/** Keep the focused input in place while updating warnings and Add buttons. */
+function refreshLoreChecks() {
+    if (!state.loreOn) return;
+    const nodes = document.querySelectorAll('#pw_overlay [data-lore-check]');
+    if (!nodes.length) return;
+    const checks = loreChecks(loreDestination().source);
+    const t = ui();
+    const limit = document.querySelector('#pw_overlay [data-lore-thai-limit]');
+    if (limit) limit.hidden = !checks.limitedThaiCheck;
+    for (const node of nodes) {
+        const [group, index] = node.dataset.loreCheck.split(':');
+        const proposal = group === 'loreProposal';
+        const offset = proposal ? state.lore.length : 0;
+        const check = checks.entries[offset + Number(index)];
+        if (!check) continue;
+        node.innerHTML = loreCheckMarkup(check, { t, esc, fmt });
+        if (proposal) {
+            const button = node.closest('.pw-lore-entry')?.querySelector('[data-act^="loreAdd:"]');
+            if (button) {
+                button.disabled = state.busy || Boolean(check.errors.length);
+                button.textContent = loreAddLabel(check, t);
+            }
+        }
+    }
+}
+
 function addLoreProposal(index) {
-    if (state.busy || !state.loreOn || !state.loreProposals[index]) return;
+    const proposal = state.loreProposals[index];
+    if (state.busy || !state.loreOn || !proposal || lorePlan.loreKeyErrors(proposal).length) return;
     pushHistory();
     const [entry] = state.loreProposals.splice(index, 1);
     state.lore.push(entry);
@@ -1000,6 +1066,11 @@ async function writeLorebook(book, entries, seedFrom = '') {
 
     // Re-saving updates entries with the same title instead of duplicating them.
     const titles = new Set(entries.map(e => e.title));
+    for (const entry of Object.values(data.entries)) {
+        if (!titles.has(entry?.comment)) continue;
+        const existingKeys = [...lorePlan.normalizeKeys(entry.key), ...lorePlan.normalizeKeys(entry.keysecondary)];
+        if (existingKeys.some(lorePlan.isRegexKey)) throw new Error(fmt(ui().loreExistingRegex, { title: entry.comment }));
+    }
     for (const [uid, entry] of Object.entries(data.entries)) {
         if (titles.has(entry?.comment)) delete data.entries[uid];
     }
@@ -1065,6 +1136,8 @@ async function save() {
 
         let book = '';
         if (state.loreOn) {
+            const issue = state.lore.flatMap(lorePlan.loreKeyErrors)[0];
+            if (issue) throw new Error(fmt(t[issue.code], { key: issue.key ?? '' }));
             if (state.lore.some(e => e.logic === 'and_any' || e.secondary.length)) {
                 throw new Error(t.loreConditionalSaveUnavailable);
             }
@@ -1072,6 +1145,7 @@ async function save() {
             if (entries.length) {
                 const branch = state.target === 'new' ? state.branch : null;
                 book = await writeLorebook(state.target === 'new' ? bookNameFor(name) : core.loreBookName(name), entries, branch?.lorebook ?? '');
+                state.loreBookCheck = null;
                 toastr.success(fmt(t.loreSavedOk, { name: book, n: entries.length }), t.title);
             }
         }
@@ -1413,13 +1487,16 @@ ${nameBlock(dis)}
 <div class="pw-sections">${SECTION_KEYS.map(k => sectionEditor(k, dis)).join('')}</div>
 <details class="pw-preview"><summary>${esc(t.previewSummary)}</summary><pre>${esc(finalText())}</pre></details>`;
 
+    const destination = state.loreOn ? loreDestination() : {};
     const lore = renderLoreStep({
         entries: state.lore, proposals: state.loreProposals, loreOn: state.loreOn, t, esc, fmt, dis,
         keywordLanguage: lorePlan.keywordLanguageKey(settings().keywordLanguage),
         customKeywordLanguage: settings().customKeywordLanguage,
         autoLanguage: state.loreOn ? loreKeywordLanguage(concreteLang(), 'auto') : '',
-        bookName: state.loreOn ? (state.target === 'new' ? bookNameFor(personaName()) : core.loreBookName(personaName())) : '',
-        seedBook: state.target === 'new' ? state.branch?.lorebook : '',
+        bookName: destination.book, seedBook: destination.seedBook,
+        checks: state.loreOn ? loreChecks(destination.source) : null,
+        canCheckBook: Boolean(destination.source),
+        bookStatus: state.loreBookCheck?.source === destination.source ? state.loreBookCheck?.status : '',
     });
 
     return `
@@ -1902,6 +1979,7 @@ function onClick(event) {
         case 'weaveAll': weave(SECTION_KEYS); return;
         case 'regen': weave([arg]); return;
         case 'loreGen': generateLore(); return;
+        case 'loreCheckBook': checkLorebookKeys(); return;
         case 'loreAdd': addLoreProposal(Number(arg)); return;
         case 'ideas': suggestIdeas(false); return;
         case 'ideasMore': suggestIdeas(true); return;
@@ -1982,14 +2060,17 @@ function onInput(event) {
         saveSettingsDebounced();
         return;
     }
-    else if (field.startsWith('lore:')) {
-        const [, i, prop] = field.split(':');
-        const entry = state.lore[Number(i)];
-        if (!entry) return;
-        if (prop === 'keys') state.lore[Number(i)] = lorePlan.withPrimaryText(entry, el.value);
-        else if (prop === 'title' || prop === 'content') entry[prop] = el.value;
+    else if (field.startsWith('lore:') || field.startsWith('loreProposal:')) {
+        const [group, i, prop] = field.split(':');
+        const entries = group === 'loreProposal' ? state.loreProposals : state.lore;
+        const entry = entries[Number(i)];
+        if (!entry || state.busy) return;
+        if (prop === 'keys' || prop === 'secondary') {
+            entries[Number(i)] = lorePlan.withLoreKeyText(entry, prop === 'keys' ? 'primary' : 'secondary', el.value);
+        } else if (group === 'lore' && (prop === 'title' || prop === 'content')) entry[prop] = el.value;
     } else return;
 
+    refreshLoreChecks();
     refreshTokens();
 }
 
@@ -2001,6 +2082,11 @@ function onChange(event) {
     if (field === 'target') {
         state.target = el.value;
         if (state.target === 'active' && !state.notes.trim() && !hasSections()) loadActive();
+    } else if (/^(?:lore|loreProposal):\d+:logic$/.test(field)) {
+        const [group, i] = field.split(':');
+        const entry = (group === 'loreProposal' ? state.loreProposals : state.lore)[Number(i)];
+        if (state.busy || !entry || !['primary', 'and_any'].includes(el.value)) return;
+        entry.logic = el.value;
     } else if (field === 'selectAfter') state.selectAfter = el.checked;
     else if (field === 'useCadence') state.useCadence = el.checked;
     else if (field === 'breakRole') { state.breakRole = el.checked; state.ideas = state.ideas.filter(i => i.used); }
