@@ -590,9 +590,31 @@ export function buildMinePrompt({ freedom, lang, size, name, transcript, stats, 
     return { systemPrompt: systemFor(lang, freedom, 'mine'), prompt: parts.filter(Boolean).join('\n\n') };
 }
 
+/** Output contract shared by Adjust and Grow. */
+function evidenceOutput({ grow = false, hasFocus = false } = {}) {
+    return [
+        'Propose a whole replacement only for a layer with supported Pattern or Change evidence. Keep every still-true fact; do not copy unchanged layers or rewrite for style.',
+        'Each EVIDENCE line must be: section | level | refs | claim. Use the lowercase section key and level, comma-separated IDs from the supplied lines, and a short explanation with the exact scope of the evidence. List every claim needed to support the proposed layer. Never invent IDs.',
+        '- moment: an isolated action, ambiguous dialogue, a clipped line, or another character’s view. Show it as context only. One event can establish what happened without establishing a lasting feeling.',
+        '- pattern: at least two distinct, complete player messages showing the same tendency. The player must confirm it.',
+        '- change: a complete player line explicitly establishes the new fact or lasting change.'
+            + (hasFocus ? ' You may cite focus only for a fact the author explicitly confirms there. A topic or request to explore a possibility alone supports no change.' : ''),
+        'Other characters, clipped lines, and background material cannot establish Pattern or Change. If the evidence for a layer conflicts, report the conflict as moment, citing both sides, and omit that replacement. Do not infer future feelings or reveal GM-only facts.',
+        'Output only tagged blocks. Include only the layer blocks with supported proposals, then EVIDENCE, then '
+            + (grow ? 'a short TITLE for the new stage if any layer changed, then ' : '')
+            + 'a non-empty SUMMARY. If nothing changed, SUMMARY alone is valid; include EVIDENCE only if there is context worth reviewing.',
+        blockFormat(['tension', 'evidence', ...(grow ? ['title'] : []), 'summary'])
+            .replace('(tension content)', '(example layer; include only changed layers)')
+            .replace('(evidence content)', 'section | level | refs | claim')
+            .replace('(title content)', '(2–5 words, no quotes or persona name)')
+            .replace('(summary content)', '(briefly explain the proposals or why nothing changed)'),
+    ].join('\n');
+}
+
 /** Evolve: propose a minimal patch after the story has moved on. */
 export function buildEvolvePrompt({ freedom, lang, size, name, sections, transcript, gender, pronouns, premise, notes, charCard, cadenceCtx }) {
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
+    const specs = blockSpecs(size, { worldCard: isWorldCard(charCard, cadenceCtx), writingStyle: cadenceCtx?.toggles?.writingStyle, task: 'evolve' });
     const prompt = [
         `PERSONA NAME: ${maskMacros(name || '(unnamed)')}`,
         identityBlock(gender, pronouns, lang),
@@ -601,66 +623,42 @@ export function buildEvolvePrompt({ freedom, lang, size, name, sections, transcr
         String(notes ?? '').trim() ? `AUTHOR'S NOTES:\n${maskMacros(notes)}` : '',
         charBlock(charCard, premise, cadenceCtx),
         `CURRENT PERSONA SHEET:\n${maskMacros(draft)}`,
-        `RECENT STORY (oldest first):\n${maskMacros(transcript)}`,
-        'Propose only changes the player establishes in the recent story, such as a changed habit, belief or way of speaking.\n'
-        + 'Output ONLY the blocks that truly need to change, fully rewritten (not diffs), keeping every still-true fact. Do not rewrite a block for style alone. A changed block must not be longer than before: replace what is no longer true instead of adding to it. If nothing has changed, output only the SUMMARY block saying so.\n'
-        + `${Object.values(blockSpecs(size, { worldCard: isWorldCard(charCard, cadenceCtx), writingStyle: cadenceCtx?.toggles?.writingStyle, task: 'evolve' })).join('\n')}\n`
-        + `${budgetLine(size)}\n`
-        + 'Finish with a SUMMARY block: one short line per changed block explaining what changed and which moment in the story caused it.\n\n'
-        + 'Output format:\n<<TENSION>>\n(only if changed)\n<</TENSION>>\n<<SUMMARY>>\n(one line per change)\n<</SUMMARY>>',
+        `RECENT STORY (oldest first, player/other labels identify who wrote each line):\n${maskMacros(transcript)}`,
+        'Propose the smallest revisions supported by the recent story. A changed block must not be longer than before: replace what is no longer true instead of adding to it.',
+        Object.values(specs).join('\n'),
+        budgetLine(size),
+        evidenceOutput(),
     ].filter(Boolean).join('\n\n');
     return { systemPrompt: systemFor(lang, freedom, 'evolve'), prompt };
 }
 
-/**
- * Grow: the player started with a sparse persona on purpose, to stay free; the story has since
- * given it a direction. Write the next, more detailed stage of the same person, with the new
- * detail concentrated on the thread that grew. It becomes a new persona with the same name.
- * @param {object} p
- * @param {string} [p.focus] what grew, in the author's words; empty: the model finds it in the story
- * @param {string} [p.size] the size of the grown sheet (usually one step above the seed's)
- * @param {string} [p.transcript] the recent story; may be empty when the focus says enough
- */
+/** Grow: propose the next stage as changes to the seed the editor will copy. */
 export function buildGrowPrompt({ freedom, lang, size, name, sections, transcript, focus, notes, charCard, premise, gender, pronouns, nameInfo, cadenceCtx = null }) {
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
-    const worldCard = isWorldCard(charCard, cadenceCtx);
-    const writingStyle = cadenceCtx?.toggles?.writingStyle || '';
-    const specs = blockSpecs(size, { worldCard, writingStyle, task: 'grow' });
-    const f = String(focus ?? '').trim();
-    const story = String(transcript ?? '').trim();
-    const keys = [...SECTION_KEYS, 'title', 'summary'];
-    const parts = [`PERSONA NAME (stays the same): ${maskMacros(name || '(unnamed)')}`];
-    const id = identityBlock(gender, pronouns, lang);
-    if (id) parts.push(id);
-    const cw = cadenceWorldBlock(cadenceCtx);
-    if (cw) parts.push(cw);
-    if (String(premise ?? '').trim()) parts.push(premiseBlock(premise, roleLocked(charCard)));
-    if (String(notes ?? '').trim()) parts.push(`AUTHOR'S NOTES:\n${maskMacros(notes)}`);
-    const nib = nameInfoBlock(nameInfo);
-    if (nib) parts.push(`${nib} Preserve the name's established details.`);
-    parts.push(`SEED PERSONA (the player kept it sparse on purpose, to stay free while the story found its shape):\n${maskMacros(draft)}`);
-    const cc = charBlock(charCard, premise, cadenceCtx);
-    if (cc) parts.push(`${cc}\n(Background: keep [[user]] consistent with this world and role.)`);
-    if (story) parts.push(`THE STORY SO FAR (most recent part, oldest first; [[user]]'s lines are the player's own):\n${maskMacros(story)}`);
-    parts.push(f
-        ? `WHAT HAS GROWN (the author's own words; this is where the new detail goes):\n${maskMacros(f)}`
-        : 'WHAT HAS GROWN: not named by the author. Expand a thread only if the player established it and the seed leaves it sparse.');
-
-    parts.push(
-        'Write the NEXT STAGE of this persona: the same person, same name, now more detailed where the story has given them a direction. It will be saved as a separate persona next to the seed, so write a complete sheet, not a patch.\n'
-        + '- Keep every fact of the seed that the story has not changed, and keep the seed\'s voice. Update facts only where the player clearly establishes a change and it respects the author’s constraints.\n'
-        + '- Put the new detail into WHAT HAS GROWN: most new words go there, spread over the blocks where it shows (what [[user]] wants and fears now, how it shows in their voice and lines, what each side now knows, how turns should be written). Every other block only sharpens to agree with it.\n'
-        + '- Grow only from what the story and the author establish: events, choices, the player\'s own lines. Small connecting details that follow from them are fine; invented backstory on threads the story never touched is not. Leave untouched areas as open as the seed left them.\n'
-        + `${story ? '- SAMPLES: keep seed lines that still fit; show the grown side with lines in the player\'s real voice, quoting or condensing their own lines from the story where one fits.\n' : ''}`
-        + 'Block formats:\n'
-        + `${SECTION_KEYS.map(k => specs[k]).join('\n')}\n`
-        + `${gender || String(pronouns ?? '').trim() ? 'CORE opens with [[user]]\'s gender and pronouns in a few words.\n' : ''}`
-        + 'TITLE: 2-5 words naming this stage, so the player can tell it from the seed in the persona list (e.g. "Heir of the Broken Blade", "after the coronation"). No quotes, no name.\n'
-        + 'SUMMARY: one short line per grown thread: what grew and which moment in the story caused it.\n\n'
-        + `${budgetLine(size)} TITLE and SUMMARY do not count toward it.\n\n`
-        + `Output exactly this format and nothing else:\n${blockFormat(keys)}`,
-    );
-    return { systemPrompt: systemFor(lang, freedom, 'grow'), prompt: parts.join('\n\n'), keys };
+    const specs = blockSpecs(size, {
+        worldCard: isWorldCard(charCard, cadenceCtx),
+        writingStyle: cadenceCtx?.toggles?.writingStyle,
+        task: 'grow',
+    });
+    const parts = [
+        `PERSONA NAME (stays the same): ${maskMacros(name || '(unnamed)')}`,
+        identityBlock(gender, pronouns, lang),
+        cadenceWorldBlock(cadenceCtx),
+        premiseBlock(premise, roleLocked(charCard)),
+        String(notes ?? '').trim() ? `AUTHOR'S NOTES:\n${maskMacros(notes)}` : '',
+        nameInfoBlock(nameInfo),
+        charBlock(charCard, premise, cadenceCtx),
+        `SEED PERSONA (the player kept it sparse on purpose, to stay free while the story found its shape):\n${maskMacros(draft)}`,
+        transcript ? `THE STORY SO FAR (oldest first, player/other labels identify who wrote each line):\n${maskMacros(transcript)}` : '',
+        focus ? `WHAT HAS GROWN (author evidence, ref: focus):\n${maskMacros(focus)}`
+            : 'WHAT HAS GROWN: not named by the author. Expand a thread only if the player established it and the seed leaves it sparse.',
+        'Propose the NEXT STAGE of the same person. The editor copies the seed and applies only the selected replacement layers. The larger size leaves room for supported detail; keep untouched areas as open as the seed left them.',
+        transcript ? 'SAMPLES: keep seed lines that still fit; quote or condense the player’s own lines where they illustrate a supported change.' : '',
+        Object.values(specs).join('\n'),
+        budgetLine(size),
+        evidenceOutput({ grow: true, hasFocus: Boolean(focus) }),
+    ];
+    return { systemPrompt: systemFor(lang, freedom, 'grow'), prompt: parts.filter(Boolean).join('\n\n') };
 }
 
 /** Lore: expand supported detail in optional keyword-triggered entries. */
