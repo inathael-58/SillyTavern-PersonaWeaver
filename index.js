@@ -343,8 +343,8 @@ function tidy(text) {
     return out;
 }
 
-function pushHistory() {
-    state.history.push({ sections: { ...state.sections }, lore: state.lore.map(e => ({ ...e })) });
+function pushHistory(draft) {
+    state.history.push({ sections: { ...state.sections }, lore: state.lore.map(e => ({ ...e })), draft });
     if (state.history.length > 10) state.history.shift();
 }
 
@@ -364,12 +364,13 @@ function budgetNow() {
  * Every request goes through here: the user sees the task, the API, the size of the request
  * and (on demand) the exact text, and must press Send. Nothing is sent otherwise.
  */
-async function callModel(p, responseLength, task) {
+async function callModel(p, responseLength, task, { beforeSend, onTruncated, beforeRecord } = {}) {
     const t = ui();
     let note = '';
     for (let attempt = 0; attempt < 2; attempt++) {
         const pick = await confirmRequest({ task, p, maxTokens: responseLength, note });
         if (!pick) throw new Cancelled(t.cancelled);
+        beforeSend?.();
         const { src, maxTokens } = pick;
 
         const label = api.sourceLabel(src, t.apiMain);
@@ -382,7 +383,8 @@ async function callModel(p, responseLength, task) {
                 empty: t.errEmpty,
                 thinking: n => fmt(t.errThinking, { n }),
                 noProfiles: t.errNoProfiles,
-            }, { noThinking: thinkingOff(src) });
+            }, { noThinking: thinkingOff(src), onTruncated });
+            beforeRecord?.();
             state.lastRaw = raw;
             if (/<<\s*CONFLICT\s*>>/i.test(raw)) throw new Error(t.errPremiseConflict);
             return raw;
@@ -756,54 +758,119 @@ async function mine() {
     });
 }
 
-async function evolve() {
+// A chat switch invalidates a proposal even when the user returns to the same chat.
+let reviewContextVersion = 0;
+
+function captureReviewContext(kind) {
+    const active = hasActivePersona();
+    const card = targetChar();
+    const grow = kind === 'grow';
+    const focus = grow ? state.growFocus.trim() : '';
+    const size = grow ? growSize() : sizeNow();
+    const draft = { ...state.sections };
+    const seed = grow ? growSeed() : {
+        sections: hasSections(draft) || state.target !== 'active' || !active
+            ? draft : core.parsePersona(power_user.persona_description),
+        name: personaName(),
+    };
+    const evidence = core.buildEvidenceWindow(chat, { msgCount: state.msgCount });
+    const author = identity();
+    const lang = concreteLang();
+    const signature = JSON.stringify([
+        reviewContextVersion, user_avatar, name1,
+        active ? power_user.persona_description : null,
+        state.target, state.branch, draft, seed, grow ? growFrom() : null,
+        focus, state.msgCount, evidence.byId, evidence.sources,
+        charSel(), card?.avatar, card?.name, card?.description, card?.personality, card?.scenario,
+        card?.data?.extensions?.world, state.breakRole, state.useCadence, author, state.notes,
+        sizeNow(), size, lang, settings().thaiSpacing,
+    ]);
+    return { seed, evidence, focus, size, author, lang, signature };
+}
+
+function requireCurrentReview(kind, signature) {
+    if (captureReviewContext(kind).signature === signature) return;
+    state[kind] = null;
+    throw new Error(ui().evidenceStale);
+}
+
+async function requestEvidenceReview(kind) {
     await run(async () => {
         const t = ui();
-        let base = state.sections;
-        if (!hasSections(base)) {
-            base = state.target === 'active' && hasActivePersona()
-                ? core.parsePersona(power_user.persona_description)
-                : core.emptySections();
-        }
-        if (!hasSections(base)) throw new Error(t.evolveNeedPersona);
-        const transcript = core.buildTranscript(chat, {
-            maxMessages: state.msgCount,
-            userName: name1,
-            charName: name2,
-        });
-        if (!transcript) throw new Error(t.mineNoChat);
+        const grow = kind === 'grow';
+        const { seed, evidence, focus, size, author, lang, signature } = captureReviewContext(kind);
+        if (!hasSections(seed.sections)) throw new Error(t.evolveNeedPersona);
+        if (!evidence.text && !focus) throw new Error(grow ? t.growNeedStory : t.mineNoChat);
 
-        const size = sizeNow();
         const { charCard, cadenceCtx } = await resolveCharContext({ includeGreeting: false });
-        const p = prompts.buildEvolvePrompt({
-            lang: concreteLang(), size, name: personaName(), sections: base, transcript,
-            charCard, cadenceCtx, notes: state.notes, ...identity(),
+        requireCurrentReview(kind, signature);
+        const buildPrompt = grow ? prompts.buildGrowPrompt : prompts.buildEvolvePrompt;
+        const p = buildPrompt({
+            ...author, lang, size, name: seed.name, sections: seed.sections,
+            transcript: evidence.text, focus, charCard, cadenceCtx, notes: state.notes,
         });
-        const raw = await callModel(p, settings().otherTokens, t.task_evolve);
-        const parsed = core.parseTagged(raw, [...SECTION_KEYS, 'summary']);
-        if (!SECTION_KEYS.some(k => parsed[k]) && !parsed.summary) throw new Error(t.errFormat);
+        const task = grow ? fmt(t.task_grow, { name: seed.name, size: t['sizeShort_' + size] }) : t.task_evolve;
+        let truncated = false;
+        const raw = await callModel(p, grow ? settings().weaveTokens : settings().otherTokens, task, {
+            beforeSend: () => {
+                requireCurrentReview(kind, signature);
+                truncated = false;
+            },
+            onTruncated: () => { truncated = true; },
+            beforeRecord: () => requireCurrentReview(kind, signature),
+        });
+        requireCurrentReview(kind, signature);
+        const result = core.validateEvidenceReply(raw, { byId: evidence.byId, hasFocus: Boolean(focus), truncated });
+        if (result.status === 'error') {
+            state[kind] = null;
+            const reason = {
+                truncated: t.evidenceErrorTruncated,
+                'invalid-tags': t.evidenceErrorTags,
+                'duplicate-block': t.evidenceErrorDuplicate,
+                'missing-summary': t.evidenceErrorSummary,
+                'malformed-evidence': t.evidenceErrorRow,
+                'unknown-ref': t.evidenceErrorRef,
+            }[result.error] ?? t.errFormat;
+            const detail = result.line ? fmt(t.evidenceErrorLine, { n: result.line }) : '';
+            state.lastError = `${reason}${detail}`;
+            return;
+        }
 
-        const patch = layerPatch(base, parsed, SECTION_KEYS, size);
-        const changed = core.changedKeys(base, core.applyPatch(base, patch));
-        state.evolve = {
-            base,
-            patch,
-            changed,
-            summary: parsed.summary ? tidy(parsed.summary) : '',
-            accept: Object.fromEntries(changed.map(k => [k, true])),
+        state[kind] = {
+            seed, size, signature, evidence, focus, claims: result.claims,
+            proposals: core.planEvidenceReview(result, seed.sections, size, tidy),
+            selected: {},
+            title: grow ? core.cleanStageTitle(tidy(result.title)) : '',
+            summary: tidy(result.summary),
         };
     });
 }
 
+function currentEvidenceReview(kind) {
+    const review = state[kind];
+    if (!review || state.busy) return null;
+    try {
+        requireCurrentReview(kind, review.signature);
+        return review;
+    } catch (err) {
+        state.lastError = err.message;
+        return null;
+    }
+}
+
+function chooseEvidence(kind, action) {
+    const review = currentEvidenceReview(kind);
+    if (review) review.selected = core.selectEvidenceChanges(review.proposals, review.selected, action);
+}
+
 function applyEvolve() {
-    const ev = state.evolve;
-    if (!ev) return;
-    const accepted = {};
-    for (const k of ev.changed) if (ev.accept[k]) accepted[k] = ev.patch[k];
+    const review = currentEvidenceReview('evolve');
+    if (!review) return;
+    const accepted = core.selectedEvidencePatch(review.proposals, review.selected);
     if (!Object.keys(accepted).length) return;
-    const current = hasSections() ? state.sections : ev.base;
+
     pushHistory();
-    state.sections = core.applyPatch(current, accepted);
+    state.sections = core.applyPatch(review.seed.sections, accepted);
     state.evolve = null;
     state.mode = 'weave';
 }
@@ -836,74 +903,32 @@ function growSeed() {
     };
 }
 
-/**
- * Grow: write the next, more detailed stage of a sparse persona from the story so far,
- * with the detail going where the story has taken it. Opened later as a new persona with the same name.
- */
-async function grow() {
-    await run(async () => {
-        const t = ui();
-        const seed = growSeed();
-        if (!hasSections(seed.sections)) throw new Error(t.evolveNeedPersona);
-        const transcript = core.buildTranscript(chat, {
-            maxMessages: state.msgCount,
-            userName: name1,
-            charName: name2,
-        });
-        if (!transcript && !state.growFocus.trim()) throw new Error(t.growNeedStory);
-
-        const size = growSize();
-        const { charCard: card, cadenceCtx } = await resolveCharContext({ includeGreeting: false });
-        const p = prompts.buildGrowPrompt({
-            lang: concreteLang(),
-            size,
-            name: seed.name,
-            sections: seed.sections,
-            transcript,
-            focus: state.growFocus,
-            // Mid-story, the opening scene is old news; the card still sets the world and the role.
-            charCard: card,
-            cadenceCtx,
-            notes: state.notes,
-            ...identity(),
-        });
-        const task = fmt(t.task_grow, { name: seed.name, size: t['sizeShort_' + size] });
-        const raw = await callModel(p, settings().weaveTokens, task);
-        const parsed = core.parseTagged(raw, p.keys);
-        if (!SECTION_KEYS.some(k => parsed[k])) throw new Error(t.errFormat);
-
-        const grown = core.applyPatch(seed.sections, layerPatch(seed.sections, parsed, SECTION_KEYS, size));
-        state.grow = {
-            seed,
-            sections: grown,
-            changed: core.changedKeys(seed.sections, grown),
-            size,
-            title: core.cleanStageTitle(tidy(parsed.title ?? '')),
-            summary: parsed.summary ? tidy(parsed.summary) : '',
-        };
-    });
-}
-
-/** Put the grown sheet in the editor as a new persona with the seed's name, ready to review and save. */
+/** Open the seed plus the selected layers in a new draft. */
 function openGrown() {
-    const g = state.grow;
+    const g = currentEvidenceReview('grow');
     if (!g) return;
-    pushHistory();
-    state.sections = { ...g.sections };
+    const accepted = core.selectedEvidencePatch(g.proposals, g.selected);
+    if (!Object.keys(accepted).length) return;
+
+    pushHistory({ target: state.target, name: state.name, branch: state.branch, size: sizeNow() });
+    state.sections = core.applyPatch(g.seed.sections, accepted);
     state.target = 'new';
     state.name = g.seed.name;
     state.branch = { title: g.title, fromName: g.seed.name, fromAvatar: g.seed.avatar ?? '', lorebook: g.seed.lorebook ?? '' };
     state.lore = [];
-    if (sizeNow() !== g.size) {
-        settings().size = g.size;
-        saveSettingsDebounced();
-        syncSettingsApi();
-    }
+    setDraftSize(g.size);
     state.grow = null;
     state.mode = 'weave';
     state.collapsed.weave = false;
     const t = ui();
     toastr.success(fmt(t.growOpened, { name: g.seed.name, size: t['sizeShort_' + g.size] }), t.title);
+}
+
+function setDraftSize(size) {
+    if (sizeNow() === size) return;
+    settings().size = size;
+    saveSettingsDebounced();
+    syncSettingsApi();
 }
 
 /** The lorebook a new persona writes to. A grown one never shares the book of the persona it grew from. */
@@ -919,6 +944,11 @@ function undo() {
     if (!last) return;
     state.sections = last.sections;
     state.lore = last.lore;
+    if (last.draft) {
+        const { size, ...draft } = last.draft;
+        Object.assign(state, draft);
+        setDraftSize(size);
+    }
 }
 
 /**
@@ -1414,6 +1444,82 @@ function evolveKindSwitch(dis) {
 </div>`;
 }
 
+function evidenceSource(review, ref, t) {
+    const source = ref === 'focus' ? review.focus : review.evidence.sources[ref];
+    const entry = review.evidence.byId[ref];
+    const role = ref === 'focus' ? t.evidenceFocus : t['evidenceRole_' + entry.role];
+    const preview = Array.from(source.replace(/\s+/gu, ' ').trim());
+    const excerpt = preview.length > 150 ? preview.slice(0, 150).join('') + '…' : preview.join('');
+    const clipped = entry?.truncated ? ` · ${t.evidenceClipped}` : '';
+    return `
+<div class="pw-evidence-source">
+  <small>${esc(role + ' · ' + ref + clipped)}</small>
+  <blockquote>${esc(excerpt)}</blockquote>
+  <details><summary>${esc(t.evidenceContext)}</summary><pre>${esc(source)}</pre></details>
+</div>`;
+}
+
+function evidenceCard(review, key, claims, selectAction, dis, t) {
+    const proposal = review.proposals[key];
+    const level = proposal?.level;
+    const selected = Boolean(review.selected[key]);
+    const label = level === 'pattern' ? t.evidenceConfirmPattern : t.evolveAccept;
+    const lock = proposal?.overflow ? t.evidenceOverflow
+        : proposal && !proposal.acceptable ? t.evidenceBlocked : '';
+    const selection = proposal?.acceptable ? `
+<button class="menu_button pw-evidence-toggle" data-act="${selectAction}:${key}" aria-label="${esc(label + ' · ' + t['sec_' + key])}" aria-pressed="${selected}" ${dis}>
+  <i class="fa-solid ${selected ? 'fa-check' : 'fa-plus'}" aria-hidden="true"></i> ${esc(selected ? t.evidenceSelected : label)}
+</button>` : '';
+    return `
+<div class="pw-diff pw-evidence-card">
+  <b>${esc(t['sec_' + key])}</b>
+  ${proposal ? `<div class="pw-diff-cols">
+    <div><small>${esc(t.evolveBefore)}</small><pre>${esc(review.seed.sections[key] || t.evolveEmpty)}</pre></div>
+    <div><small>${esc(t.evolveAfter)}</small><pre>${esc(proposal.text)}</pre></div>
+  </div>` : ''}
+  ${claims.map(claim => `<div class="pw-evidence-claim">
+    <b>${esc(t['evidenceLevel_' + claim.level])}</b>
+    <p>${esc(core.unmaskMacros(claim.claim))}</p>
+    ${claim.refs.map(ref => evidenceSource(review, ref, t)).join('')}
+  </div>`).join('')}
+  ${lock ? `<p class="pw-hint">${esc(lock)}</p>` : ''}
+  ${selection}
+</div>`;
+}
+
+function evidenceReviewBody(review, kind, dis) {
+    if (!review) return '';
+    const t = ui();
+    const grow = kind === 'grow';
+    const selectAction = kind + 'Select';
+    const count = Object.keys(core.selectedEvidencePatch(review.proposals, review.selected)).length;
+    const selectable = Object.values(review.proposals).some(proposal => proposal.acceptable);
+    const batch = Object.values(review.proposals).some(proposal => proposal.batchEligible);
+    const cards = SECTION_KEYS.map(key => {
+        const claims = review.claims.filter(claim => claim.section === key);
+        return review.proposals[key] || claims.length ? evidenceCard(review, key, claims, selectAction, dis, t) : '';
+    }).join('');
+
+    return `
+<div class="pw-grown pw-evidence-review">
+  <div class="pw-why"><b>${esc(grow ? t.growWhat : t.evolveWhy)}</b><pre>${esc(review.summary)}</pre></div>
+  ${grow && selectable ? `<label class="pw-field">
+    <span class="pw-field-label">${esc(fmt(t.growTitleLabel, { name: review.seed.name }))}</span>
+    <input class="text_pole" data-field="growTitle" value="${esc(review.title)}" placeholder="${esc(t.growDefaultTitle)}" ${dis}>
+    <small class="pw-hint">${esc(t.growTitleHint)}</small>
+  </label>` : ''}
+  ${!selectable ? `<p class="pw-hint">${esc(t.evidenceNothing)}</p>` : ''}
+  <div class="pw-row pw-evidence-actions">
+    ${selectable ? `<span role="status">${esc(fmt(t.evidenceCount, { n: count }))}</span>` : ''}
+    ${batch ? `<button class="menu_button" data-act="${selectAction}:all" ${dis}>${esc(t.evidenceSelectAll)}</button>` : ''}
+    ${selectable ? `<button class="menu_button pw-primary" data-act="${grow ? 'growOpen' : 'evolveApply'}" ${count ? dis : 'disabled'}>${esc(grow ? t.growOpen : t.evolveApply)}</button>` : ''}
+    <button class="menu_button" data-act="${kind}Discard" ${dis}>${esc(t.growDiscard)}</button>
+  </div>
+  ${grow && selectable ? `<small class="pw-hint">${esc(t.growOpenHint)}</small>` : ''}
+  ${cards}
+</div>`;
+}
+
 function growBody(dis) {
     const t = ui();
     const from = growFrom();
@@ -1428,35 +1534,7 @@ function growBody(dis) {
         .map(k => `<option value="${k}" ${k === size ? 'selected' : ''}>${esc(fmt(t['size_' + k], { n: core.SIZES[k].tokens }))}</option>`)
         .join('');
 
-    const g = state.grow;
-    let result = '';
-    if (g) {
-        const same = SECTION_KEYS.filter(k => !g.changed.includes(k)).map(k => t['sec_' + k]);
-        result = `
-<div class="pw-grown">
-  <label class="pw-field">
-    <span class="pw-field-label"><i class="fa-solid fa-tag"></i> ${esc(fmt(t.growTitleLabel, { name: g.seed.name }))}</span>
-    <input class="text_pole" data-field="growTitle" value="${esc(g.title)}" placeholder="${esc(t.growDefaultTitle)}" ${dis}>
-    <small class="pw-hint">${esc(t.growTitleHint)}</small>
-  </label>
-  ${g.summary ? `<div class="pw-why"><b>${esc(t.growWhat)}</b><pre>${esc(g.summary)}</pre></div>` : ''}
-  ${g.changed.map(k => `
-<div class="pw-diff">
-  <b>${esc(t['sec_' + k])}</b>
-  <div class="pw-diff-cols">
-    <div><small>${esc(t.growSeedCol)}</small><pre>${esc(String(g.seed.sections[k] || '').trim() || t.evolveEmpty)}</pre></div>
-    <div><small>${esc(t.growGrownCol)}</small><pre>${esc(g.sections[k])}</pre></div>
-  </div>
-</div>`).join('')}
-  ${same.length ? `<small class="pw-hint">${esc(fmt(t.growSame, { layers: same.join(', ') }))}</small>` : ''}
-  <div class="pw-row">
-    <button class="menu_button pw-primary" data-act="growOpen" ${dis}><i class="fa-solid fa-user-plus"></i> ${esc(t.growOpen)}</button>
-    <button class="menu_button" data-act="growDiscard" ${dis}><i class="fa-solid fa-xmark"></i> ${esc(t.growDiscard)}</button>
-  </div>
-  <small class="pw-hint">${esc(t.growOpenHint)}</small>
-</div>`;
-    }
-
+    const review = state.grow;
     return `
 <p class="pw-hint">${esc(t.growIntro)}</p>
 <div class="pw-field">
@@ -1474,38 +1552,21 @@ function growBody(dis) {
   <label class="pw-inline">${esc(t.growSizeLabel)} <select class="text_pole" data-field="growSize" ${dis}>${sizeOpts}</select></label>
   ${countField(dis)}
 </div>
-<button class="menu_button pw-primary" data-act="growRun" ${dis}><i class="fa-solid fa-code-branch"></i> ${esc(g ? t.growAgain : t.growRun)}</button>
-${result}`;
+<button class="menu_button pw-primary" data-act="growRun" ${dis}><i class="fa-solid fa-code-branch"></i> ${esc(review ? t.growAgain : t.growRun)}</button>
+${evidenceReviewBody(review, 'grow', dis)}`;
 }
 
 function evolveBody(dis) {
     const t = ui();
     if (state.evolveKind === 'grow') return `${evolveKindSwitch(dis)}${growBody(dis)}`;
-    const ev = state.evolve;
-    let result = '';
-    if (ev) {
-        if (!ev.changed.length) {
-            result = `<p class="pw-hint">${esc(t.evolveNothing)}</p>`;
-        } else {
-            result = ev.changed.map(k => `
-<div class="pw-diff">
-  <label class="pw-check"><input type="checkbox" data-field="accept:${k}" ${ev.accept[k] ? 'checked' : ''}> <b>${esc(t.evolveAccept)}: ${esc(t['sec_' + k])}</b></label>
-  <div class="pw-diff-cols">
-    <div><small>${esc(t.evolveBefore)}</small><pre>${esc(String(ev.base[k] || '').trim() || t.evolveEmpty)}</pre></div>
-    <div><small>${esc(t.evolveAfter)}</small><pre>${esc(ev.patch[k])}</pre></div>
-  </div>
-</div>`).join('');
-            result += `<button class="menu_button pw-primary" data-act="evolveApply" ${dis}>${esc(t.evolveApply)}</button>`;
-        }
-        if (ev.summary) result = `<div class="pw-why"><b>${esc(t.evolveWhy)}</b><pre>${esc(ev.summary)}</pre></div>${result}`;
-    }
+    const review = state.evolve;
     return `
 ${evolveKindSwitch(dis)}
 <p class="pw-hint">${esc(t.evolveIntro)}</p>
 <div class="pw-row">${countField(dis)}
   <button class="menu_button pw-primary" data-act="evolveRun" ${dis}><i class="fa-solid fa-seedling"></i> ${esc(t.evolveRun)}</button>
 </div>
-${result}`;
+${evidenceReviewBody(review, 'evolve', dis)}`;
 }
 
 function sourceSelectHtml(attrs) {
@@ -1586,6 +1647,8 @@ function layout() {
 function render() {
     const root = document.getElementById('pw_overlay');
     if (!root) return;
+    currentEvidenceReview('evolve');
+    currentEvidenceReview('grow');
     const prev = root.querySelector('.pw-body');
     const scroll = prev ? prev.scrollTop : 0;
     root.innerHTML = layout();
@@ -1839,11 +1902,20 @@ function onClick(event) {
         case 'reloadNew': reloadWithFreshFiles(); return;
         case 'loreRemove': pushHistory(); state.lore.splice(Number(arg), 1); render(); return;
         case 'mineRun': mine(); return;
-        case 'evolveRun': evolve(); return;
+        case 'evolveRun': requestEvidenceReview('evolve'); return;
         case 'evolveApply': applyEvolve(); render(); return;
-        case 'growRun': grow(); return;
+        case 'growRun': requestEvidenceReview('grow'); return;
         case 'growOpen': openGrown(); render(); return;
-        case 'growDiscard': state.grow = null; render(); return;
+        case 'evolveSelect': case 'growSelect': {
+            chooseEvidence(act === 'growSelect' ? 'grow' : 'evolve', arg);
+            render();
+            document.getElementById('pw_overlay')?.querySelector(`[data-act="${el.dataset.act}"]`)?.focus({ preventScroll: true });
+            return;
+        }
+        case 'evolveDiscard': case 'growDiscard':
+            state[act === 'growDiscard' ? 'grow' : 'evolve'] = null;
+            render();
+            return;
         case 'branchClear': state.branch = null; render(); return;
         case 'openCadencePreflight': globalThis.Cadence?.openPreflight?.(); return;
         case 'undo': undo(); render(); return;
@@ -1923,14 +1995,11 @@ function onChange(event) {
         state.ideas = state.ideas.filter(idea => idea.used);
         state.names = [];
         if (state.nameInfo?.pending) state.nameInfo = null;
-        state.evolve = null;
-        state.grow = null;
     }
     else if (field === 'loreOn') state.loreOn = el.checked;
     else if (field === 'evolveKind') state.evolveKind = el.value === 'grow' ? 'grow' : 'adjust';
     else if (field === 'growFrom') state.growFrom = el.value === 'draft' ? 'draft' : 'active';
     else if (field === 'growSize') state.growSize = core.sizeKey(el.value);
-    else if (field.startsWith('accept:')) { if (state.evolve) state.evolve.accept[field.slice(7)] = el.checked; return; }
     else if (field === 'msgCount') { state.msgCount = Math.max(5, Math.min(200, Number(el.value) || DEFAULTS.messages)); render(); return; }
     else return;
 
@@ -2121,8 +2190,17 @@ jQuery(() => {
         }
     }
     setTimeout(() => checkForNewVersion(), 3000);
-    eventSource.on(event_types.CHAT_CHANGED, () => checkForNewVersion());
+    eventSource.on(event_types.CHAT_CHANGED, () => {
+        reviewContextVersion++;
+        checkForNewVersion();
+        if (state.evolve || state.grow) render();
+    });
+    if (event_types.PERSONA_UPDATED) eventSource.on(event_types.PERSONA_UPDATED, () => {
+        reviewContextVersion++;
+        if (state.evolve || state.grow) render();
+    });
     eventSource.on('cadence:preflight_saved', () => {
+        reviewContextVersion++;
         if (document.getElementById('pw_overlay')) render();
     });
     globalThis.PersonaWeaver = { open: openWeaver, version: VERSION, remote: () => remoteVersion, isStale };

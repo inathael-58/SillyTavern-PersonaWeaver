@@ -363,6 +363,47 @@ export function validateEvidenceReply(raw, {
     };
 }
 
+
+/** Prepare the before/after review without trimming evidence-backed facts to fit a layer. */
+export function planEvidenceReview(result, base, size, normalize = unmaskMacros) {
+    const proposals = {};
+    for (const key of SECTION_KEYS) {
+        const section = result.sections[key];
+        if (!section?.text) continue;
+        const text = normalize(section.text);
+        if (!text.trim() || text.trim() === String(base[key] ?? '').trim()) continue;
+        const lineCap = sizeSpec(size).lines[key];
+        const overflow = section.acceptable && Boolean(lineCap && fitLayer(key, text, size) !== capLines(text, 0));
+        proposals[key] = {
+            ...section,
+            text,
+            overflow,
+            acceptable: section.acceptable && !overflow,
+            batchEligible: section.batchEligible && !overflow,
+        };
+    }
+    return proposals;
+}
+
+/** Clicking a Pattern is both its confirmation and its selection. */
+export function selectEvidenceChanges(proposals, selected, action) {
+    const next = { ...selected };
+    if (action === 'all') {
+        for (const [key, proposal] of Object.entries(proposals)) {
+            if (proposal.batchEligible) next[key] = true;
+        }
+    } else if (Object.hasOwn(proposals, action) && proposals[action].acceptable) {
+        next[action] = !next[action];
+    }
+    return next;
+}
+
+export function selectedEvidencePatch(proposals, selected) {
+    return Object.fromEntries(Object.entries(proposals)
+        .filter(([key, proposal]) => proposal.acceptable && selected[key] === true)
+        .map(([key, proposal]) => [key, proposal.text]));
+}
+
 export function splitKeys(raw) {
     const seen = new Set();
     const keys = [];
@@ -1015,12 +1056,14 @@ export function buildEvidenceWindow(chat, {
             entry.text = cutEvidenceText(entry.text, maxChars - header.length);
         }
         total += separator + header.length + entry.text.length;
-        kept.push(entry);
+        kept.push({ entry, source: message.mes });
     }
-    const entries = kept.reverse().map((entry, i) => ({ id: `m${i + 1}`, ...entry }));
+    kept.reverse();
+    const entries = kept.map(({ entry }, i) => ({ id: `m${i + 1}`, ...entry }));
     const byId = Object.fromEntries(entries.map(entry => [entry.id, entry]));
     const text = entries.map(entry => evidenceHeader(entry.id, entry) + entry.text).join('\n');
-    return { text, entries, byId };
+    const sources = Object.fromEntries(entries.map(({ id }, i) => [id, kept[i].source]));
+    return { text, entries, byId, sources };
 }
 
 export function styleStats(chat, { maxMessages = 60 } = {}) {
