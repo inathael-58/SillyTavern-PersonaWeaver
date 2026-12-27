@@ -364,7 +364,7 @@ function budgetNow() {
  * Every request goes through here: the user sees the task, the API, the size of the request
  * and (on demand) the exact text, and must press Send. Nothing is sent otherwise.
  */
-async function callModel(p, responseLength, task, { beforeSend, onTruncated, keepRaw = true } = {}) {
+async function callModel(p, responseLength, task, { beforeSend, onTruncated, beforeRecord } = {}) {
     const t = ui();
     let note = '';
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -384,7 +384,8 @@ async function callModel(p, responseLength, task, { beforeSend, onTruncated, kee
                 thinking: n => fmt(t.errThinking, { n }),
                 noProfiles: t.errNoProfiles,
             }, { noThinking: thinkingOff(src), onTruncated });
-            if (keepRaw) state.lastRaw = raw;
+            beforeRecord?.();
+            state.lastRaw = raw;
             if (/<<\s*CONFLICT\s*>>/i.test(raw)) throw new Error(t.errPremiseConflict);
             return raw;
         } catch (err) {
@@ -811,15 +812,17 @@ async function requestEvidenceReview(kind) {
         const task = grow ? fmt(t.task_grow, { name: seed.name, size: t['sizeShort_' + size] }) : t.task_evolve;
         let truncated = false;
         const raw = await callModel(p, grow ? settings().weaveTokens : settings().otherTokens, task, {
-            beforeSend: () => requireCurrentReview(kind, signature),
+            beforeSend: () => {
+                requireCurrentReview(kind, signature);
+                truncated = false;
+            },
             onTruncated: () => { truncated = true; },
-            keepRaw: false,
+            beforeRecord: () => requireCurrentReview(kind, signature),
         });
         requireCurrentReview(kind, signature);
         const result = core.validateEvidenceReply(raw, { byId: evidence.byId, hasFocus: Boolean(focus), truncated });
         if (result.status === 'error') {
             state[kind] = null;
-            state.lastRaw = raw;
             const reason = {
                 truncated: t.evidenceErrorTruncated,
                 'invalid-tags': t.evidenceErrorTags,
@@ -1531,7 +1534,7 @@ function growBody(dis) {
         .map(k => `<option value="${k}" ${k === size ? 'selected' : ''}>${esc(fmt(t['size_' + k], { n: core.SIZES[k].tokens }))}</option>`)
         .join('');
 
-    const review = state.busy ? state.grow : currentEvidenceReview('grow');
+    const review = state.grow;
     return `
 <p class="pw-hint">${esc(t.growIntro)}</p>
 <div class="pw-field">
@@ -1556,7 +1559,7 @@ ${evidenceReviewBody(review, 'grow', dis)}`;
 function evolveBody(dis) {
     const t = ui();
     if (state.evolveKind === 'grow') return `${evolveKindSwitch(dis)}${growBody(dis)}`;
-    const review = state.busy ? state.evolve : currentEvidenceReview('evolve');
+    const review = state.evolve;
     return `
 ${evolveKindSwitch(dis)}
 <p class="pw-hint">${esc(t.evolveIntro)}</p>
@@ -1644,6 +1647,8 @@ function layout() {
 function render() {
     const root = document.getElementById('pw_overlay');
     if (!root) return;
+    currentEvidenceReview('evolve');
+    currentEvidenceReview('grow');
     const prev = root.querySelector('.pw-body');
     const scroll = prev ? prev.scrollTop : 0;
     root.innerHTML = layout();
@@ -2190,7 +2195,10 @@ jQuery(() => {
         checkForNewVersion();
         if (state.evolve || state.grow) render();
     });
-    if (event_types.PERSONA_UPDATED) eventSource.on(event_types.PERSONA_UPDATED, () => { reviewContextVersion++; });
+    if (event_types.PERSONA_UPDATED) eventSource.on(event_types.PERSONA_UPDATED, () => {
+        reviewContextVersion++;
+        if (state.evolve || state.grow) render();
+    });
     eventSource.on('cadence:preflight_saved', () => {
         reviewContextVersion++;
         if (document.getElementById('pw_overlay')) render();

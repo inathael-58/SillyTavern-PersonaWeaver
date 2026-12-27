@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import * as core from '../core.js';
 import * as prompts from '../prompts.js';
-import { detectTruncation } from '../api.js';
+import { detectTruncation, ThinkingOnly } from '../api.js';
 import { STRINGS, fmt, resolveUiLang } from '../i18n.js';
 
 const entryPoint = await readFile(new URL('../index.js', import.meta.url), 'utf8');
@@ -12,7 +12,7 @@ const entryPoint = await readFile(new URL('../index.js', import.meta.url), 'utf8
 const script = entryPoint
     .replace(/^import\s[^;]+;\r?\n/gm, '')
     .replace('import.meta.url', 'extensionUrl')
-    + '\n({ state, onClick, requestEvidenceReview });';
+    + '\n({ state, onClick, onChange, requestEvidenceReview });';
 
 const summary = '<<SUMMARY>>The player describes the key.<</SUMMARY>>';
 const block = (tag, text) => '<<' + tag + '>>\n' + text + '\n<</' + tag + '>>\n';
@@ -32,6 +32,8 @@ const seed = {
 function harness({ chat = history, raw = summary, finishReason = '', choice = 'ok', send } = {}) {
     const overlay = { innerHTML: '', querySelector: () => null };
     const calls = [];
+    const listeners = new Map();
+    let boot;
     const ctx = {
         extensionUrl: new URL('../index.js', import.meta.url).href,
         URL, core, SECTION_KEYS: core.SECTION_KEYS, prompts, STRINGS, fmt, resolveUiLang, chat,
@@ -45,9 +47,12 @@ function harness({ chat = history, raw = summary, finishReason = '', choice = 'o
         getCurrentLocale: () => 'en',
         createDiagnostics: () => ({}),
         saveSettingsDebounced() {},
-        jQuery() {},
+        jQuery(init) { boot = init; },
+        installThemePalette() {},
+        event_types: { CHAT_CHANGED: 'chat', PERSONA_UPDATED: 'persona' },
+        eventSource: { on: (event, fn) => listeners.set(event, fn) },
         toastr: { info() {}, success() {}, warning() {}, error() {} },
-        console: { error() {} },
+        console: { error() {}, log() {} },
         setTimeout() {}, clearTimeout() {},
         document: {
             getElementById: id => id === 'pw_overlay' ? overlay : null,
@@ -66,27 +71,35 @@ function harness({ chat = history, raw = summary, finishReason = '', choice = 'o
             removeEventListener() {},
         },
         api: {
+            ThinkingOnly,
             resolveSource: source => source,
             sourceLabel: source => source,
             sourceOptions: () => [{ id: 'main', label: 'Main' }],
             canSkipThinking: () => false,
             async send(source, p, _budget, _timeout, _messages, options) {
                 calls.push({ source, ...p });
-                const reply = send ? await send() : raw;
+                const reply = send ? await send(options) : raw;
                 const truncation = detectTruncation(reply, p.prompt, finishReason);
                 if (truncation.truncated) options.onTruncated(truncation);
                 return reply;
             },
         },
     };
-    const { state, onClick, requestEvidenceReview } = runInNewContext(script, ctx);
+    const { state, onClick, onChange, requestEvidenceReview } = runInNewContext(script, ctx);
+    // Register the extension’s real event listeners without mounting unrelated host UI.
+    ctx.restoreDraft = () => false;
+    ctx.mountSettings = ctx.registerSlashCommand = ctx.checkForNewVersion = () => {};
+    ctx.mountMenu = () => true;
+    boot();
     Object.assign(state, { mode: 'evolve', target: 'active', sections: { ...seed } });
     const click = act => onClick({ target: { closest: () => ({ dataset: { act } }) } });
     const review = kind => {
         state.evolveKind = kind === 'evolve' ? 'adjust' : 'grow';
         return requestEvidenceReview(kind);
     };
-    return { ctx, state, click, review, calls, overlay };
+    const change = (field, value) => onChange({ target: { dataset: { field }, value } });
+    const emit = event => listeners.get(event)();
+    return { ctx, state, click, review, calls, overlay, change, emit };
 }
 
 test('A07: Evolve displays a Moment and full source without enabling application', async () => {
@@ -208,6 +221,7 @@ test('A11: switching persona in flight or editing a draft before Apply invalidat
     app.ctx.user_avatar = 'avatar-b';
     finish(raw);
     await pending;
+    assert.equal(app.state.lastRaw, '');
     assert.equal(app.state.grow, null);
     assert.match(app.state.lastError, /out of date/);
     assert.deepEqual({ ...app.state.sections }, seed);
@@ -229,4 +243,85 @@ test('A09: cancelling the review request sends nothing and leaves the draft inta
     assert.equal(app.calls.length, 0);
     assert.equal(app.state.evolve, null);
     assert.deepEqual({ ...app.state.sections }, seed);
+});
+
+test('overflow locks Change and Pattern while Moment shows the evidence warning', async () => {
+    for (const level of ['change', 'pattern', 'moment']) {
+        const raw = block('TENSION', 'one\ntwo\nthree\nfour\nfive')
+            + evidence(`tension | ${level} | m2,m3 | Key`) + summary;
+        const app = harness({ raw });
+        await app.review('evolve');
+        const proposal = app.state.evolve.proposals.tension;
+        assert.equal(proposal.acceptable, false);
+        assert.equal(proposal.batchEligible, false);
+        assert.equal(proposal.overflow, level !== 'moment');
+        assert.match(app.overlay.innerHTML, level === 'moment' ? /needs stronger/ : /exceeds the layer/);
+        app.click('evolveSelect:tension');
+        app.click('evolveSelect:all');
+        assert.ok(!app.state.evolve.selected.tension);
+        app.click('evolveApply');
+        assert.deepEqual({ ...app.state.sections }, seed);
+        assert.equal(app.state.history.length, 0);
+    }
+});
+
+test('chat, persona and settings changes immediately render stale review alerts', async () => {
+    for (const [kind, change] of [
+        ['evolve', app => app.emit('chat')],
+        ['grow', app => app.emit('persona')],
+        ['evolve', app => app.change('msgCount', '85')],
+        ['grow', app => app.change('growSize', 'lean')],
+        ['grow', app => { app.state.mode = 'mine'; app.emit('cadence:preflight_saved'); }],
+    ]) {
+        const app = harness();
+        await app.review(kind);
+        assert.ok(app.state[kind]);
+        change(app);
+        assert.equal(app.state[kind], null);
+        assert.match(app.overlay.innerHTML, /role="alert".*out of date/);
+    }
+});
+
+test('Evolve and Grow retain current raw proposals, no-change and conflict replies', async () => {
+    const proposal = block('TENSION', 'Loan') + evidence('tension | change | m2 | Key') + summary;
+    for (const kind of ['evolve', 'grow']) {
+        for (const raw of [proposal, summary, '<<CONFLICT>>Mismatch']) {
+            const app = harness({ raw });
+            await app.review(kind);
+            assert.equal(app.state.lastRaw, raw);
+            assert.match(app.overlay.innerHTML, /class="pw-raw"/);
+            if (raw.includes('CONFLICT')) {
+                assert.match(app.state.lastError, /clashes/);
+                assert.equal(app.state[kind], null);
+            } else assert.ok(app.state[kind]);
+        }
+    }
+});
+
+test('a clean confirmed retry discards the previous attempt’s truncation flag', async () => {
+    const app = harness({ send(options) {
+        if (app.calls.length === 1) {
+            options.onTruncated();
+            throw new ThinkingOnly('retry', 1);
+        }
+        return summary;
+    } });
+    await app.review('evolve');
+    assert.equal(app.calls.length, 2);
+    assert.equal(app.state.lastError, '');
+    assert.ok(app.state.evolve);
+    assert.equal(app.state.lastRaw, summary);
+});
+
+test('a stale conflict from the Evolve button never reaches Raw output', async () => {
+    const app = harness({ send() {
+        app.ctx.user_avatar = 'avatar-b';
+        return '<<CONFLICT>>Old persona';
+    } });
+    app.click('evolveRun');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.calls.length, 1);
+    assert.equal(app.state.lastRaw, '');
+    assert.match(app.overlay.innerHTML, /out of date/);
+    assert.doesNotMatch(app.overlay.innerHTML, /Old persona/);
 });

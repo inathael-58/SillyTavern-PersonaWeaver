@@ -373,7 +373,7 @@ export function planEvidenceReview(result, base, size, normalize = unmaskMacros)
         const text = normalize(section.text);
         if (!text.trim() || text.trim() === String(base[key] ?? '').trim()) continue;
         const lineCap = sizeSpec(size).lines[key];
-        const overflow = Boolean(lineCap && fitLayer(key, text, size) !== capLines(text, 0));
+        const overflow = section.acceptable && Boolean(lineCap && fitLayer(key, text, size) !== capLines(text, 0));
         proposals[key] = {
             ...section,
             text,
