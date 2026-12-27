@@ -404,48 +404,7 @@ export function selectedEvidencePatch(proposals, selected) {
         .map(([key, proposal]) => [key, proposal.text]));
 }
 
-export function splitKeys(raw) {
-    const seen = new Set();
-    const keys = [];
-    for (const part of String(raw ?? '').split(/[,،、]/)) {
-        const k = part.trim().replace(/^["'“”‘’]+|["'“”‘’]+$/g, '').trim();
-        const id = k.toLowerCase();
-        if (k && !seen.has(id)) {
-            seen.add(id);
-            keys.push(k);
-        }
-    }
-    return keys.slice(0, 8);
-}
-
-/** Parse `@@ENTRY | Title | key1, key2` followed by content lines. */
-export function parseLore(raw) {
-    const text = stripFences(raw).replace(/\r\n/g, '\n');
-    const entries = [];
-    let current = null;
-    for (const line of text.split('\n')) {
-        const m = line.match(/^\s*@@ENTRY\s*\|\s*([^|]*?)\s*\|\s*(.*?)\s*$/i);
-        if (m) {
-            if (current) entries.push(current);
-            current = { title: m[1], keys: splitKeys(m[2]), content: [] };
-            continue;
-        }
-        if (current) current.content.push(line);
-    }
-    if (current) entries.push(current);
-    return entries
-        .map(e => ({ title: e.title || 'Entry', keys: e.keys, content: e.content.join('\n').trim() }))
-        .filter(e => e.content && e.keys.length);
-}
-
-/** Distinguish an explicit no-op from an unreadable or mixed Lore response. */
-export function parseLoreReply(raw) {
-    const text = stripFences(raw).trim();
-    if (/^@@NONE$/i.test(text)) return { kind: 'none' };
-    if (/^\s*@@NONE\b/im.test(text)) return { kind: 'invalid' };
-    const entries = parseLore(text);
-    return entries.length ? { kind: 'entries', entries } : { kind: 'invalid' };
-}
+export { splitKeys, parseLore, parseLoreReply, loreEntryFields } from './lore-plan.js';
 
 export const IDEA_KINDS = ['fit', 'wild'];
 export const IDEA_MIXES = ['mix', 'fit', 'wild'];
@@ -1124,13 +1083,4 @@ export function cleanStageTitle(text) {
     const line = String(text ?? '').split('\n').map(l => l.trim()).find(Boolean) ?? '';
     const t = line.replace(/^(?:[-•*]|\d+[.)])\s*/, '').replace(/^\*\*|\*\*$/g, '').replace(/^["“'‘「]+|["”'’」]+$/g, '').trim();
     return t.length > 40 ? `${t.slice(0, 39).trimEnd()}…` : t;
-}
-
-export function loreEntryFields(entry, index = 0) {
-    return {
-        key: [...entry.keys],
-        comment: entry.title,
-        content: entry.content,
-        order: 100 + index,
-    };
 }

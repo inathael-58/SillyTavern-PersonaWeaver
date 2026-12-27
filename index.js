@@ -32,12 +32,14 @@ import * as core from './core.js';
 import { SECTION_KEYS } from './core.js';
 import { STRINGS, fmt, resolveUiLang } from './i18n.js';
 import * as prompts from './prompts.js';
+import * as lorePlan from './lore-plan.js';
+import { renderLoreStep } from './lore-ui.js';
 
 const MODULE = 'persona_weaver';
 const VERSION = '0.10.0'; // keep in sync with manifest.json
 const BASE_URL = new URL('.', import.meta.url);
 /** Every file of the extension, so a hard refresh can replace all of them in the browser cache. */
-const FILES = ['index.js', 'api.js', 'core.js', 'prompts.js', 'i18n.js', 'diagnostics.js', 'theme-palette.js', 'style.css', 'manifest.json'];
+const FILES = ['index.js', 'api.js', 'core.js', 'lore-plan.js', 'lore-ui.js', 'prompts.js', 'i18n.js', 'diagnostics.js', 'theme-palette.js', 'style.css', 'manifest.json'];
 
 // Extensions > Persona Weaver > Diagnose (and /pweave-debug): opens the weaver, measures it, reports.
 const DIAG = createDiagnostics({
@@ -344,7 +346,7 @@ function tidy(text) {
 }
 
 function pushHistory(draft) {
-    state.history.push({ sections: { ...state.sections }, lore: state.lore.map(e => ({ ...e })), draft });
+    state.history.push({ sections: { ...state.sections }, lore: lorePlan.copyLoreDraft(state.lore), draft });
     if (state.history.length > 10) state.history.shift();
 }
 
@@ -712,7 +714,7 @@ async function generateLore() {
             ...identity(),
         });
         const raw = await callModel(p, settings().otherTokens, t.task_lore);
-        const reply = core.parseLoreReply(raw);
+        const reply = lorePlan.parseLoreReply(raw);
         if (reply.kind === 'none') {
             toastr.info(t.loreNoProposal, t.title);
             return;
@@ -721,7 +723,9 @@ async function generateLore() {
         pushHistory();
         state.lore = reply.entries.map(e => ({
             title: tidy(e.title),
-            keysText: e.keys.join(', '),
+            primary: e.keys,
+            secondary: [],
+            logic: 'primary',
             content: tidy(e.content),
         }));
     });
@@ -973,7 +977,7 @@ async function writeLorebook(book, entries, seedFrom = '') {
     entries.forEach((e, i) => {
         const entry = createWorldInfoEntry(book, data);
         if (!entry) throw new Error('Could not create a lorebook entry.');
-        Object.assign(entry, core.loreEntryFields(e, i));
+        Object.assign(entry, lorePlan.loreEntryFields(e, i));
     });
     await saveWorldInfo(book, data, true);
     await updateWorldInfoList();
@@ -1032,9 +1036,10 @@ async function save() {
 
         let book = '';
         if (state.loreOn) {
-            const entries = state.lore
-                .map(e => ({ title: e.title.trim(), keys: core.splitKeys(e.keysText), content: e.content.trim() }))
-                .filter(e => e.title && e.keys.length && e.content);
+            if (state.lore.some(e => e.logic === 'and_any' || e.secondary.length)) {
+                throw new Error(t.loreConditionalSaveUnavailable);
+            }
+            const entries = lorePlan.legacySaveEntries(state.lore);
             if (entries.length) {
                 const branch = state.target === 'new' ? state.branch : null;
                 book = await writeLorebook(state.target === 'new' ? bookNameFor(name) : core.loreBookName(name), entries, branch?.lorebook ?? '');
@@ -1080,19 +1085,6 @@ function sectionEditor(key, dis) {
     <button class="menu_button pw-mini" data-act="regen:${key}" title="${esc(t.regen)}" ${dis}><i class="fa-solid fa-rotate"></i></button>
   </div>
   <textarea class="text_pole" rows="${rows}" data-field="sec:${key}">${esc(state.sections[key])}</textarea>
-</div>`;
-}
-
-function loreEditor(entry, i, dis) {
-    const t = ui();
-    return `
-<div class="pw-lore-entry">
-  <div class="pw-row">
-    <input class="text_pole" data-field="lore:${i}:title" value="${esc(entry.title)}" placeholder="${esc(t.loreEntryTitle)}">
-    <button class="menu_button pw-mini" data-act="loreRemove:${i}" title="${esc(t.loreRemove)}" ${dis}><i class="fa-solid fa-xmark"></i></button>
-  </div>
-  <input class="text_pole" data-field="lore:${i}:keys" value="${esc(entry.keysText)}" placeholder="${esc(t.loreEntryKeys)}">
-  <textarea class="text_pole" rows="4" data-field="lore:${i}:content" placeholder="${esc(t.loreEntryContent)}">${esc(entry.content)}</textarea>
 </div>`;
 }
 
@@ -1392,13 +1384,11 @@ ${nameBlock(dis)}
 <div class="pw-sections">${SECTION_KEYS.map(k => sectionEditor(k, dis)).join('')}</div>
 <details class="pw-preview"><summary>${esc(t.previewSummary)}</summary><pre>${esc(finalText())}</pre></details>`;
 
-    const lore = `
-<label class="pw-check"><input type="checkbox" data-field="loreOn" ${state.loreOn ? 'checked' : ''}> ${esc(t.loreToggle)}</label>
-${state.loreOn ? `
-<div class="pw-hint">${esc(fmt(t.loreHint, { name: state.target === 'new' ? bookNameFor(personaName()) : core.loreBookName(personaName()) }))}</div>
-${state.target === 'new' && state.branch?.lorebook ? `<small class="pw-hint">${esc(fmt(t.branchLore, { book: state.branch.lorebook }))}</small>` : ''}
-<button class="menu_button" data-act="loreGen" ${dis}><i class="fa-solid fa-book"></i> ${esc(t.loreGenerate)}</button>
-${state.lore.map((e, i) => loreEditor(e, i, dis)).join('')}` : ''}`;
+    const lore = renderLoreStep({
+        entries: state.lore, loreOn: state.loreOn, t, esc, fmt, dis,
+        bookName: state.loreOn ? (state.target === 'new' ? bookNameFor(personaName()) : core.loreBookName(personaName())) : '',
+        seedBook: state.target === 'new' ? state.branch?.lorebook : '',
+    });
 
     return `
 <div class="pw-steps">
@@ -1815,7 +1805,7 @@ function stashDraft() {
         sessionStorage.setItem(DRAFT_KEY, JSON.stringify({
             mode: state.mode, target: state.target, name: state.name, notes: state.notes, freedom: state.freedom,
             premise: state.premise, gender: state.gender, pronouns: state.pronouns, names: state.names, nameInfo: state.nameInfo,
-            sections: state.sections, loreOn: state.loreOn, lore: state.lore, charSel: state.charSel, ideas: state.ideas, open: Boolean(document.getElementById('pw_overlay')),
+            sections: state.sections, loreOn: state.loreOn, lore: lorePlan.copyLoreDraft(state.lore), charSel: state.charSel, ideas: state.ideas, open: Boolean(document.getElementById('pw_overlay')),
             evolveKind: state.evolveKind, growFocus: state.growFocus, branch: state.branch,
         }));
     } catch { /* storage blocked: the draft is lost, the reload still works */ }
@@ -1840,7 +1830,7 @@ function restoreDraft() {
     state.nameInfo = draft.nameInfo && typeof draft.nameInfo === 'object' ? draft.nameInfo : null;
     state.sections = { ...core.emptySections(), ...(draft.sections ?? {}) };
     state.loreOn = Boolean(draft.loreOn);
-    state.lore = Array.isArray(draft.lore) ? draft.lore : [];
+    state.lore = lorePlan.restoreLoreDraft(draft.lore);
     state.charSel = typeof draft.charSel === 'string' ? draft.charSel : null;
     state.ideas = Array.isArray(draft.ideas) ? draft.ideas : [];
     state.evolveKind = draft.evolveKind === 'grow' ? 'grow' : 'adjust';
@@ -1955,7 +1945,9 @@ function onInput(event) {
     else if (field.startsWith('lore:')) {
         const [, i, prop] = field.split(':');
         const entry = state.lore[Number(i)];
-        if (entry) entry[prop === 'keys' ? 'keysText' : prop] = el.value;
+        if (!entry) return;
+        if (prop === 'keys') state.lore[Number(i)] = lorePlan.withPrimaryText(entry, el.value);
+        else if (prop === 'title' || prop === 'content') entry[prop] = el.value;
     } else return;
 
     refreshTokens();
