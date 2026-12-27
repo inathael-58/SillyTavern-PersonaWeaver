@@ -80,7 +80,6 @@ export function lorePlanStatusMarkup(row, { t, esc, fmt }) {
 export function loreReviewSummaryMarkup(plan, { t, esc, fmt, dis }) {
     return `
 <div class="pw-hint" role="status">${esc(fmt(t.lorePlanTotals, plan.counts))}</div>
-${plan.needsWriter ? `<div class="pw-hint">${esc(t.loreReviewNeedsWriter)}</div>` : ''}
 ${plan.confirmed
     ? `<div role="status">${esc(t.loreReviewConfirmed)}</div>`
     : `<button class="menu_button pw-primary" data-act="loreReviewConfirm" ${dis || (plan.needsChoice || plan.counts.conflict ? 'disabled' : '')}>${esc(t.loreReviewConfirm)}</button>`}`;
@@ -181,7 +180,23 @@ ${keywordLanguage === 'custom' ? `
 </label>` : ''}`;
 }
 
-function reviewHeader({ entries, review, plan, reviewStale, sharedSource, t, esc, fmt, dis }) {
+function changedLoreMarkup({ book, changes }, { t, esc, fmt }) {
+    const value = data => data === undefined ? t.lorePlanNone : JSON.stringify(data);
+    return `
+<details class="pw-lore-entry" open>
+  <summary>${esc(fmt(t.loreDataChangedTitle, { book }))}</summary>
+  <div class="pw-lore-diff">
+    ${changes.map(change => `
+    <div>
+      <strong>${esc([change.uid == null ? t.loreBookMetadata : fmt(t.lorePlanUid, { uid: change.uid }), change.field].filter(Boolean).join(' · '))}</strong>
+      <span>${esc(fmt(t.lorePlanBefore, { value: value(change.before) }))}</span>
+      <span>${esc(fmt(t.lorePlanAfter, { value: value(change.after) }))}</span>
+    </div>`).join('')}
+  </div>
+</details>`;
+}
+
+function reviewHeader({ entries, review, plan, reviewStale, sharedSource, dataChanges, t, esc, fmt, dis }) {
     if (!entries.length) return '';
     return `
 <div class="pw-lore-review">
@@ -197,6 +212,8 @@ function reviewHeader({ entries, review, plan, reviewStale, sharedSource, t, esc
         <option value="update-shared" ${review.sharedChoice === 'update-shared' ? 'selected' : ''}>${esc(fmt(t.loreReviewShared, { book: sharedSource }))}</option>
       </select>
     </label>` : ''}
+  ${review?.earlierBook ? `<div class="pw-hint" role="status">${esc(fmt(t.loreReviewEarlierBook, { book: review.earlierBook }))}</div>` : ''}
+  ${dataChanges?.changes.length ? changedLoreMarkup(dataChanges, { t, esc, fmt }) : ''}
   <div data-lore-plan-summary>${plan ? loreReviewSummaryMarkup(plan, { t, esc, fmt, dis }) : ''}</div>
 </div>`;
 }

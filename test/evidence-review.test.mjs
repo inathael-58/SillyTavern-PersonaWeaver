@@ -34,6 +34,7 @@ const seed = {
 function harness({
     chat = history, raw = summary, finishReason = '', choice = 'ok', send, draft,
     characters = [], this_chid = -1, worldBooks = {}, activeLorebook = 'Mira’s book', otherLorebook, globalBooks = [],
+    worldWrite, settingsSave, personaCreate, worldBookName = name => name,
 } = {}) {
     const overlay = { innerHTML: '', querySelector: () => null };
     const calls = [];
@@ -41,12 +42,19 @@ function harness({
     const requests = [];
     const writes = [];
     const bookReads = [];
+    const persisted = structuredClone(worldBooks);
+    const listedBooks = () => Object.keys(persisted).map(worldBookName);
+    const worldInfoCache = new Map();
+    const effects = [];
+    const avatarsCreated = [];
+    let savedPowerUser;
+    const json = data => ({ ok: true, json: async () => structuredClone(data) });
     const store = new Map();
     if (draft) store.set('persona_weaver_draft', JSON.stringify(draft));
     let boot;
     const ctx = {
         extensionUrl: new URL('../index.js', import.meta.url).href,
-        URL, structuredClone, core, SECTION_KEYS: core.SECTION_KEYS, prompts, lorePlan, renderLoreStep, loreAddLabel, loreCheckMarkup, lorePlanLabel, lorePlanStatusMarkup, loreReviewSummaryMarkup, STRINGS, fmt, resolveUiLang, chat,
+        URL, AbortController, structuredClone, core, SECTION_KEYS: core.SECTION_KEYS, prompts, lorePlan, renderLoreStep, loreAddLabel, loreCheckMarkup, lorePlanLabel, lorePlanStatusMarkup, loreReviewSummaryMarkup, STRINGS, fmt, resolveUiLang, chat,
         characters, this_chid, name1: 'Mira', name2: 'Ren', user_avatar: 'avatar-a',
         power_user: {
             personas: { 'avatar-a': 'Mira', 'avatar-b': 'Mira' },
@@ -60,18 +68,37 @@ function harness({
         getCurrentLocale: () => 'en',
         createDiagnostics: () => ({}),
         saveSettingsDebounced() {},
-        saveSettings() {},
-        fetch(url, options) { requests.push({ url, options }); return Promise.resolve(); },
+        getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+        async saveSettings() {
+            effects.push('settings');
+            const result = await settingsSave?.();
+            if (result !== false) savedPowerUser = structuredClone(ctx.power_user);
+        },
+        fetch(url, options) {
+            requests.push({ url, options });
+            if (url === '/api/settings/get') return Promise.resolve(json({ world_names: listedBooks(), settings: JSON.stringify({ power_user: savedPowerUser }) }));
+            if (url === '/api/worldinfo/get') {
+                const { name } = JSON.parse(options.body);
+                bookReads.push(name);
+                effects.push('read:' + name);
+                return Promise.resolve(json(persisted[name] ?? { entries: {} }));
+            }
+            return Promise.resolve();
+        },
         location: { reload() {} },
         sessionStorage: {
             getItem: key => store.get(key),
             setItem: (key, val) => store.set(key, val),
             removeItem: key => store.delete(key),
         },
-        world_names: Object.keys(worldBooks),
+        world_names: listedBooks(),
+        worldInfoHost: { worldInfoCache },
         world_info: { globalSelect: globalBooks },
         getContext: () => ({
-            executeSlashCommandsWithOptions() {
+            executeSlashCommandsWithOptions(cmd) {
+                avatarsCreated.push(cmd);
+                effects.push('createPersona');
+                if (personaCreate) return personaCreate(ctx);
                 ctx.power_user.persona_descriptions['new-avatar'] = {};
                 return { pipe: 'new-avatar' };
             },
@@ -80,15 +107,24 @@ function harness({
         setUserAvatar() {},
         loadWorldInfo(book) {
             bookReads.push(book);
-            return Promise.resolve(structuredClone(worldBooks[book]));
+            return Promise.resolve(structuredClone(persisted[book]));
         },
         createWorldInfoEntry(_book, data) {
             let uid = 0;
             while (Object.hasOwn(data.entries, uid)) uid++;
             return data.entries[uid] = { uid };
         },
-        saveWorldInfo(book, data) { writes.push({ book, data }); },
-        updateWorldInfoList() {},
+        async saveWorldInfo(book, data) {
+            effects.push('write:' + book);
+            writes.push({ book, data: structuredClone(data) });
+            worldInfoCache.set(book, data);
+            if (worldWrite) return worldWrite({ book, data, persisted, writes });
+            persisted[book] = structuredClone(data);
+        },
+        updateWorldInfoList() {
+            effects.push('refreshWorldList');
+            ctx.world_names.splice(0, ctx.world_names.length, ...listedBooks());
+        },
         setPersonaDescription() {},
         jQuery(init) { boot = init; },
         installThemePalette() {},
@@ -143,7 +179,7 @@ function harness({
     const change = (field, value) => onChange({ target: { dataset: { field }, value, checked: Boolean(value) } });
     const emit = event => listeners.get(event)();
     const input = (field, value) => onInput({ target: { dataset: { field }, value } });
-    return { ctx, state, click, review, calls, overlay, change, emit, input, requests, writes, bookReads, store, loreDestination, readLoreSnapshot, stageLoreMerge };
+    return { ctx, state, click, review, calls, overlay, change, emit, input, requests, writes, bookReads, persisted, effects, avatarsCreated, store, loreDestination, readLoreSnapshot, stageLoreMerge };
 }
 
 test('A07: Evolve displays a Moment and full source without enabling application', async () => {
@@ -452,7 +488,7 @@ test('B02: Step 4 keeps secondary keys and unfinished edits across Undo and refr
     assert.deepEqual(restored.writes, []);
     restored.click('save');
     await new Promise(resolve => setImmediate(resolve));
-    assert.match(restored.state.lastError, /secondary keys/);
+    assert.match(restored.state.lastError, /Review and confirm/);
     assert.deepEqual(restored.writes, []);
 });
 
@@ -727,7 +763,7 @@ test('S03: Grow uses an unused stage name and preserves the source binding when 
     changes.click('save');
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(changes.state.lastError, '');
-    assert.deepEqual(changes.bookReads, [linkedLorebook]);
+    assert.deepEqual(changes.bookReads, [linkedLorebook, base + ' 3']);
     assert.equal(changes.writes[0].book, base + ' 3');
     assert.deepEqual(changes.writes[0].data.entries[7], manualLore.entries[7]);
     assert.deepEqual(changes.writes[0].data.entries[9], manualLore.entries[9]);
@@ -846,15 +882,28 @@ test('PW-12E/S01: Step 4 reviews explicit UID changes and Undo only resets the d
     assert.deepEqual(app.writes, []);
     assert.deepEqual(app.calls, []);
 
-    app.click('save');
-    await new Promise(resolve => setImmediate(resolve));
-    assert.match(app.state.lastError, /requires the next save update/);
-    assert.deepEqual(app.writes, []);
     app.click('loreRemove:0');
     app.click('undo');
     assert.equal(app.state.lore[0].title, 'The offer');
     assert.equal(app.state.loreReview.signature, '');
     assert.deepEqual(app.writes, []);
+
+    app.change('loreResolution:0:action', 'uid:7');
+    app.change('loreResolution:0:field:content', true);
+    app.change('loreResolution:0:removePrimary:1', true);
+    app.click('loreReviewConfirm');
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.state.lastError, '');
+    assert.equal(app.persisted[linkedLorebook].entries[7].content, 'Updated account.');
+    assert.deepEqual(app.persisted[linkedLorebook].entries[7].key, ['wedding']);
+    assert.equal(app.persisted[linkedLorebook].entries[7].order, 251);
+    assert.deepEqual(app.persisted[linkedLorebook].entries[9], manualLore.entries[9]);
+    assert.equal(app.writes.length, 1);
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.state.lastError, '');
+    assert.equal(app.writes.length, 1);
 });
 
 test('PW-12E/B05: explicitly skip an invalid row and preserve unedited plain Persona text', async () => {
@@ -989,4 +1038,360 @@ test('PW-12E: Step 4 ignores blank existing keys in removal controls and events'
     app.click('loreReviewConfirm');
     assert.equal(app.state.loreReview.signature, '');
     assert.deepEqual(app.writes, []);
+});
+
+async function confirmStepFour(app) {
+    app.click('loreReview');
+    await new Promise(resolve => setImmediate(resolve));
+    app.click('loreReviewConfirm');
+    assert.ok(app.state.loreReview.signature);
+}
+
+test('S05: a server edit after review shows a UID diff and stops before writing', async () => {
+    const draft = { target: 'active', loreOn: true, sections: seed, lore: [
+        { title: 'Ferry', primary: ['river crossing'], content: 'They travel by ferry.' },
+    ] };
+    const app = harness({ draft, activeLorebook: linkedLorebook, worldBooks: { [linkedLorebook]: manualLore } });
+    await confirmStepFour(app);
+    app.persisted[linkedLorebook].entries[7].content = 'Edited on the host.';
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(app.writes.length, 0);
+    assert.equal(app.effects.includes('settings'), false);
+    assert.match(app.state.lastError, /changed after review/);
+    assert.match(app.overlay.innerHTML, /UID 7 · content/);
+    assert.match(app.overlay.innerHTML, /Original account/);
+    assert.match(app.overlay.innerHTML, /Edited on the host/);
+    assert.equal(app.state.lore.length, 1);
+});
+
+test('S05: Save refuses to overwrite a new destination claimed after review', async () => {
+    const draft = { target: 'active', loreOn: true, sections: seed, lore: [
+        { title: 'Ferry', primary: ['river crossing'], content: 'They travel by ferry.' },
+    ] };
+    const app = harness({ draft, activeLorebook: '' });
+    await confirmStepFour(app);
+    app.persisted['PW - Mira'] = { entries: {} };
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.state.lastError, /now exists/);
+    assert.deepEqual(app.writes, []);
+    assert.equal(app.ctx.power_user.persona_descriptions['avatar-a'].lorebook, '');
+    await confirmStepFour(app);
+    assert.equal(app.state.loreReview.snapshot.book, 'PW - Mira 2');
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.state.lastError, '');
+    assert.equal(app.writes[0].book, 'PW - Mira 2');
+    assert.deepEqual(app.persisted['PW - Mira'], { entries: {} });
+});
+
+test('S04/S06: a timed-out write can be read back and linked without a second write', async () => {
+    let finishHostWrite;
+    const draft = { target: 'active', loreOn: true, sections: seed, lore: [
+        { title: 'Ferry debt', primary: ['river crossing'], secondary: ['repayment'],
+            logic: 'and_any', content: 'The ferryman lent them money.' },
+    ] };
+    const app = harness({ draft, activeLorebook: '', worldWrite({ book, data, persisted }) {
+        persisted[book] = structuredClone(data);
+        return new Promise(resolve => { finishHostWrite = resolve; });
+    } });
+    await confirmStepFour(app);
+    app.ctx.setTimeout = setTimeout;
+    app.ctx.clearTimeout = clearTimeout;
+    app.ctx.extension_settings.persona_weaver.timeoutSec = 0.02;
+    app.click('save');
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    assert.match(app.state.lastError, /Could not verify/);
+    assert.equal(app.ctx.power_user.persona_descriptions['avatar-a'].lorebook, '');
+    assert.equal(app.effects.includes('settings'), false);
+    assert.equal(app.writes.length, 1);
+    const pending = app.state.pendingLoreWrite;
+    assert.equal(pending.inFlight, true);
+    app.click('loreReview');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.state.pendingLoreWrite, pending);
+
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    finishHostWrite();
+    assert.equal(app.state.lastError, '');
+    assert.equal(app.writes.length, 1);
+    assert.equal(app.ctx.power_user.persona_descriptions['avatar-a'].lorebook, 'PW - Mira');
+    const entry = app.persisted['PW - Mira'].entries[0];
+    assert.deepEqual(entry.keysecondary, ['repayment']);
+    assert.equal(entry.selective, true);
+    assert.equal(entry.selectiveLogic, 0);
+    assert.deepEqual(app.effects, ['write:PW - Mira', 'read:PW - Mira', 'refreshWorldList', 'settings']);
+});
+
+test('S06: a failed write can retry after a fresh read of the destination', async () => {
+    const draft = { target: 'active', loreOn: true, sections: seed, lore: [
+        { title: 'Ferry', primary: ['river crossing'], content: 'They travel by ferry.' },
+    ] };
+    const app = harness({ draft, activeLorebook: '', worldWrite({ book, data, persisted, writes }) {
+        if (writes.length === 1) throw new Error('Socket closed');
+        persisted[book] = structuredClone(data);
+    } });
+
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.state.lastError, /Could not verify/);
+    assert.equal(app.ctx.power_user.persona_descriptions['avatar-a'].lorebook, '');
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(app.state.lastError, '');
+    assert.equal(app.writes.length, 2);
+    assert.deepEqual(Object.keys(app.persisted['PW - Mira'].entries), ['0']);
+    assert.deepEqual(app.effects, [
+        'write:PW - Mira', 'read:PW - Mira', 'write:PW - Mira', 'read:PW - Mira', 'refreshWorldList', 'settings',
+    ]);
+});
+
+test('S04/S06: block linkage if World Info drops reviewed secondary keys', async () => {
+    const draft = { target: 'active', loreOn: true, sections: seed, lore: [
+        { title: 'Ferry debt', primary: ['river crossing'], secondary: ['repayment'],
+            logic: 'and_any', content: 'The ferryman lent them money.' },
+    ] };
+    const app = harness({ draft, activeLorebook: '', worldWrite({ book, data, persisted }) {
+        persisted[book] = structuredClone(data);
+        persisted[book].entries[0].keysecondary = [];
+    } });
+    await confirmStepFour(app);
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.match(app.state.lastError, /Could not verify/);
+    assert.match(app.overlay.innerHTML, /UID 0 · keysecondary/);
+    assert.equal(app.ctx.power_user.persona_descriptions['avatar-a'].lorebook, '');
+    assert.equal(app.effects.includes('settings'), false);
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.writes.length, 1);
+    assert.equal(app.state.lore.length, 1);
+});
+
+test('S07: verify lore before creating a Persona and never repeat uncertain avatar creation', async () => {
+    const draft = { target: 'new', name: 'Mira', loreOn: true, sections: seed, lore: [
+        { title: 'Ferry', primary: ['river crossing'], content: 'They travel by ferry.' },
+    ] };
+    const app = harness({ draft, personaCreate(ctx) {
+        ctx.power_user.persona_descriptions['new-avatar'] = {};
+        throw new Error('Lost avatar response');
+    } });
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.state.lastError, /Lore was verified in “PW - Mira”/);
+    assert.match(app.state.lastError, /Check Persona Management for the avatar/);
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.deepEqual(app.effects, ['write:PW - Mira', 'read:PW - Mira', 'refreshWorldList', 'createPersona']);
+    assert.equal(app.writes.length, 1);
+    assert.equal(app.avatarsCreated.length, 1);
+    assert.equal(app.ctx.power_user.persona_descriptions['new-avatar'].lorebook, undefined);
+    assert.equal(app.state.lore[0].title, 'Ferry');
+});
+
+test('S08: block repeated Save and stop Persona linkage when the avatar changes during writing', async () => {
+    let finish;
+    const draft = { target: 'active', loreOn: true, sections: seed, lore: [
+        { title: 'Ferry', primary: ['river crossing'], content: 'They travel by ferry.' },
+    ] };
+    const app = harness({ draft, activeLorebook: '', otherLorebook: 'Other book', worldBooks: { 'Other book': { entries: {} } },
+        worldWrite({ book, data, persisted, writes }) {
+            if (writes.length > 1) {
+                persisted[book] = structuredClone(data);
+                return;
+            }
+            return new Promise(resolve => { finish = () => { persisted[book] = structuredClone(data); resolve(); }; });
+        },
+    });
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.writes.length, 1);
+    app.click('save');
+    app.input('lore:0:content', 'Should not be edited while writing');
+    app.ctx.user_avatar = 'avatar-b';
+    finish();
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(app.writes.length, 1);
+    assert.equal(app.state.lore[0].content, 'They travel by ferry.');
+    assert.match(app.state.lastError, /Lore was verified in “PW - Mira”/);
+    assert.equal(app.ctx.power_user.persona_descriptions['avatar-a'].lorebook, '');
+    assert.equal(app.ctx.power_user.persona_descriptions['avatar-b'].lorebook, 'Other book');
+    assert.equal(app.effects.includes('settings'), false);
+
+    await confirmStepFour(app);
+    assert.match(app.overlay.innerHTML, /earlier save targeted “PW - Mira”/);
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.state.lastError, '');
+    assert.deepEqual(app.writes.map(write => write.book), ['PW - Mira', 'Other book']);
+    assert.equal(app.ctx.power_user.persona_descriptions['avatar-a'].lorebook, '');
+    assert.equal(app.ctx.power_user.persona_descriptions['avatar-b'].lorebook, 'Other book');
+});
+
+test('S07: Persona settings readback catches a silently unsuccessful save', async () => {
+    let personaAttempts = 0;
+    const draft = { target: 'active', loreOn: true, sections: seed, lore: [
+        { title: 'Ferry', primary: ['river crossing'], content: 'They travel by ferry.' },
+    ] };
+    const app = harness({ draft, activeLorebook: '', settingsSave() {
+        personaAttempts++;
+        return personaAttempts > 1;
+    } });
+
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.state.lastError, /Lore was verified in “PW - Mira”/);
+    assert.match(app.state.lastError, /Check the persona description and lorebook link/);
+    assert.equal(app.state.lore.length, 1);
+    assert.equal(app.writes.length, 1);
+
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.state.lastError, '');
+    assert.equal(personaAttempts, 2);
+    assert.equal(app.writes.length, 1);
+    assert.equal(app.persisted['PW - Mira'].entries[0].comment, 'Ferry');
+});
+
+test('S03/S04: Save applies an approved shared-book copy and keeps the original unchanged', async () => {
+    const draft = { target: 'active', loreOn: true, sections: seed, lore: [
+        { title: 'Ferry', primary: ['river crossing'], secondary: ['repayment'],
+            logic: 'and_any', content: 'They travel by ferry.' },
+    ] };
+    const app = harness({ draft, activeLorebook: linkedLorebook, otherLorebook: linkedLorebook,
+        worldBooks: { [linkedLorebook]: manualLore },
+    });
+    app.click('loreReview');
+    await new Promise(resolve => setImmediate(resolve));
+    app.change('loreSharedChoice', 'copy');
+    await new Promise(resolve => setImmediate(resolve));
+    app.click('loreReviewConfirm');
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(app.state.lastError, '');
+    assert.equal(app.writes.length, 1);
+    const copy = linkedLorebook + ' 2';
+    assert.equal(app.writes[0].book, copy);
+    assert.deepEqual(app.persisted[linkedLorebook], manualLore);
+    assert.equal(app.persisted[copy].entries[0].selective, true);
+    assert.equal(app.ctx.power_user.persona_descriptions['avatar-a'].lorebook, copy);
+    assert.equal(app.ctx.power_user.persona_descriptions['avatar-b'].lorebook, linkedLorebook);
+});
+
+test('S06: a fresh review repairs dropped keys on the persisted UID without duplicating the entry', async () => {
+    const draft = { target: 'active', loreOn: true, sections: seed, lore: [
+        { title: 'Ferry debt', primary: ['river crossing'], secondary: ['repayment'],
+            logic: 'and_any', content: 'The ferryman lent them money.' },
+    ] };
+    const app = harness({
+        draft, activeLorebook: linkedLorebook, worldBooks: { [linkedLorebook]: { entries: {} } },
+        worldWrite({ book, data, persisted, writes }) {
+            persisted[book] = structuredClone(data);
+            if (writes.length === 1) persisted[book].entries[0].keysecondary = [];
+        },
+    });
+    await confirmStepFour(app);
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.state.lastError, /Could not verify/);
+    app.input('lore:0:secondary', 'repayment, debt');
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.writes.length, 1);
+
+    const pending = app.state.pendingLoreWrite;
+    const fetch = app.ctx.fetch;
+    app.ctx.fetch = (url, options) => url === '/api/worldinfo/get'
+        ? Promise.resolve({ ok: false })
+        : fetch(url, options);
+    app.click('loreReview');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.state.loreReview.status, 'failed');
+    assert.equal(app.state.pendingLoreWrite, pending);
+    app.ctx.fetch = fetch;
+
+    app.click('loreReview');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.overlay.innerHTML, /UID 0 · Ferry debt/);
+    app.change('loreResolution:0:action', 'uid:0');
+    app.change('loreResolution:0:field:secondary', true);
+    app.click('loreReviewConfirm');
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(app.state.lastError, '');
+    assert.equal(app.writes.length, 2);
+    assert.deepEqual(Object.keys(app.persisted[linkedLorebook].entries), ['0']);
+    assert.deepEqual(app.persisted[linkedLorebook].entries[0].keysecondary, ['repayment', 'debt']);
+});
+
+test('S07: an uncertain creation blocks the same name but permits a distinct Persona', async () => {
+    let attempts = 0;
+    const app = harness({ draft: { target: 'new', name: 'Mira', sections: seed }, personaCreate(ctx) {
+        if (++attempts === 1) throw new Error('Lost avatar response');
+        ctx.power_user.persona_descriptions['new-avatar'] = {};
+        return { pipe: 'new-avatar' };
+    } });
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(attempts, 1);
+    assert.match(app.state.lastError, /Check Persona Management/);
+
+    app.input('name', 'Ren');
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.state.lastError, '');
+    assert.equal(attempts, 2);
+
+    app.input('name', '  MIRA  ');
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(attempts, 2);
+    assert.match(app.state.lastError, /Check Persona Management/);
+});
+
+test('S07: changing the active avatar before a new Persona save aborts before /persona-create', async () => {
+    const app = harness({ draft: { target: 'new', name: 'Mira', loreOn: true, sections: seed } });
+    app.click('save');
+    app.ctx.user_avatar = 'avatar-b';
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.match(app.state.lastError, /persona or lorebook destination changed/i);
+    assert.doesNotMatch(app.state.lastError, /Check Persona Management/);
+    assert.deepEqual(app.avatarsCreated, []);
+    assert.deepEqual(app.writes, []);
+});
+
+test('S04: Save recognizes an NFC book binding reported as NFD by the filesystem', async () => {
+    const book = 'บันทึก Café'.normalize('NFC');
+    const decomposed = book.normalize('NFD');
+    assert.notEqual(book, decomposed);
+    assert.equal(decomposed.normalize('NFC'), book);
+    const app = harness({
+        activeLorebook: book, worldBooks: { [book]: { entries: {} } },
+        worldBookName: name => name.normalize('NFD'),
+        draft: { target: 'active', loreOn: true, sections: seed, lore: [
+            { title: 'The ferry', primary: ['river crossing'], content: 'They travel by ferry.' },
+        ] },
+    });
+    assert.deepEqual(app.ctx.world_names, [decomposed]);
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(app.state.lastError, '');
+    assert.deepEqual(app.bookReads, [book, book]);
+    assert.equal(app.writes[0].book, book);
+    assert.equal(app.persisted[book].entries[0].comment, 'The ferry');
+    assert.equal(app.ctx.power_user.persona_descriptions['avatar-a'].lorebook, book);
 });

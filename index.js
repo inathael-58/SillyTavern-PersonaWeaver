@@ -9,6 +9,7 @@ import {
     chat,
     eventSource,
     event_types,
+    getRequestHeaders,
     name1,
     name2,
     saveSettings,
@@ -26,6 +27,7 @@ import { createDiagnostics } from './diagnostics.js';
 import { installThemePalette } from './theme-palette.js';
 import { getTokenCountAsync } from '../../../tokenizers.js';
 import { createWorldInfoEntry, loadWorldInfo, saveWorldInfo, updateWorldInfoList, world_names, world_info } from '../../../world-info.js';
+import * as worldInfoHost from '../../../world-info.js';
 
 import * as api from './api.js';
 import * as core from './core.js';
@@ -104,6 +106,11 @@ const state = {
     loreProposals: [],
     loreBookCheck: null,
     loreReview: null,
+    loreDataChanges: null,
+    pendingLoreWrite: null,
+    lastLoreSaveKey: '',
+    pendingPersonaCreates: new Map(),
+    saving: false,
     selectAfter: true,
     msgCount: DEFAULTS.messages,
     freedom: DEFAULTS.freedom,
@@ -752,7 +759,7 @@ async function generateLore() {
     });
 }
 
-function loreDestination(sharedChoice) {
+function loreDestination(sharedChoice, names = world_names) {
     const active = state.target === 'active';
     const branch = active ? null : state.branch;
     const name = personaName();
@@ -768,38 +775,108 @@ function loreDestination(sharedChoice) {
         getContext()?.chatMetadata?.world_info,
     ].filter(book => typeof book === 'string' && book);
     const chosen = lorePlan.chooseLoreDestination({
-        base, linkedBook, seedBook, names: Array.isArray(world_names) ? world_names : [], sharedBooks, sharedChoice,
+        base, linkedBook, seedBook, names: Array.isArray(names) ? names : [], sharedBooks, sharedChoice,
     });
     return { ...chosen, base, linkedBook, seedBook, target: state.target, avatar: user_avatar };
 }
 
-async function readLoreSnapshot(destination) {
-    if (!destination.source) return { ...destination, data: { entries: {} } };
-    let data;
-    try { data = await loadWorldInfo(destination.source); } catch { /* report the source below */ }
+async function readHostJSON(path, body) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), settings().timeoutSec * 1000);
+    try {
+        const response = await fetch(path, {
+            method: 'POST', headers: getRequestHeaders(), body: JSON.stringify(body),
+            cache: 'no-store', signal: controller.signal,
+        });
+        if (!response.ok) throw new Error('Host read failed');
+        return await response.json();
+    } finally { clearTimeout(timer); }
+}
+
+async function readLoreNames() {
+    const data = await readHostJSON('/api/settings/get', {});
+    if (!Array.isArray(data?.world_names)) throw new Error('Missing World Info names');
+    return data.world_names;
+}
+
+function loreNameExists(names, name) {
+    const id = name.normalize('NFC').toLowerCase();
+    return names.some(candidate => candidate.normalize('NFC').toLowerCase() === id);
+}
+
+/** Use the host's read route without its optimistic cache or automatic migrations. */
+async function readPersistedLore(book) {
+    const data = await readHostJSON('/api/worldinfo/get', { name: book });
+    const names = await readLoreNames();
+    const normalizedBook = book.normalize('NFC');
+    if (!names.some(name => name.normalize('NFC') === normalizedBook)) return { data: null, names };
     if (!data?.entries || typeof data.entries !== 'object' || Array.isArray(data.entries)) {
-        throw new Error(fmt(ui().loreSourceUnavailable, { book: destination.source }));
+        throw new Error('Invalid World Info data');
     }
-    return { ...destination, data: structuredClone(data) };
+    return { data, names };
+}
+
+async function readLoreSnapshot(destination) {
+    const t = ui();
+    let data, names;
+    try {
+        if (destination.source) ({ data, names } = await readPersistedLore(destination.source));
+        else {
+            data = { entries: {} };
+            names = await readLoreNames();
+        }
+    } catch {
+        throw new Error(fmt(t.loreSourceUnavailable, { book: destination.source || destination.book }));
+    }
+    if (!data) throw new Error(fmt(t.loreSourceUnavailable, { book: destination.source }));
+    if (destination.book !== destination.source && loreNameExists(names, destination.book)) {
+        throw new Error(fmt(t.loreDestinationTaken, { book: destination.book }));
+    }
+    return { ...destination, data: structuredClone(data), names };
+}
+
+function loreReviewAnchor(destination) {
+    const { avatar, target, base, linkedBook, seedBook, mode } = destination;
+    return JSON.stringify([avatar, target, base, linkedBook, seedBook, mode]);
 }
 
 function currentLoreReview() {
     const review = state.loreReview;
-    if (!review || review.anchor !== JSON.stringify(loreDestination())) return null;
+    if (!review || review.anchor !== loreReviewAnchor(loreDestination())) return null;
     return review;
 }
 
 async function openLoreReview(sharedChoice = '') {
     if (state.busy || !state.loreOn || !state.lore.length) return;
+    const pending = state.pendingLoreWrite;
+    if (pending?.inFlight) {
+        state.lastError = fmt(ui().loreWriteUncertain, { book: pending.destination.book });
+        render();
+        return;
+    }
     const base = loreDestination();
     const review = {
-        anchor: JSON.stringify(base), destination: loreDestination(sharedChoice), copyBook: base.book,
+        anchor: loreReviewAnchor(base), destination: loreDestination(sharedChoice), copyBook: base.book,
         sharedChoice, resolutions: [], signature: '', status: 'loading',
     };
     state.loreReview = review;
+    state.loreDataChanges = null;
     render();
     try {
+        const names = await readLoreNames();
+        if (currentLoreReview() !== review) return;
+        review.destination = loreDestination(sharedChoice, names);
+        review.copyBook = loreDestination(undefined, names).book;
         review.snapshot = await readLoreSnapshot(review.destination);
+        if (currentLoreReview() !== review) return;
+        // Discard the old staged payload only after a fresh server snapshot is available.
+        if (pending && state.pendingLoreWrite === pending && !pending.inFlight) {
+            if (pending.destination.book !== review.destination.book) {
+                review.earlierBook = pending.destination.book;
+            }
+            state.pendingLoreWrite = null;
+            state.lastError = '';
+        }
         review.status = 'ready';
     } catch (error) {
         review.status = 'failed';
@@ -826,11 +903,7 @@ function reviewLorePlan(review) {
     const counts = { create: 0, update: 0, skip: 0, conflict: 0 };
     for (const row of plan.operations) counts[row.action]++;
     const needsChoice = review.destination.requiresChoice && plan.operations.some(row => row.action !== 'skip');
-    const created = plan.operations.filter(row => row.action === 'create');
-    const safeCreates = lorePlan.planLoreMerge(review.snapshot, created.map(row => state.lore[row.index]));
-    const needsWriter = counts.update > 0 || Boolean(review.sharedChoice && created.length)
-        || created.some(row => row.fields.selective) || safeCreates.operations.some(row => row.action !== 'create');
-    return { ...plan, counts, confirmed, needsChoice, needsWriter };
+    return { ...plan, counts, confirmed, needsChoice };
 }
 
 function confirmLoreReview() {
@@ -891,15 +964,13 @@ function changeLoreResolution(field, el) {
     render(field);
 }
 
-function selectedLoreEntries() {
-    if (!state.loreReview || !state.lore.length) return state.lore;
+function confirmedLoreReview() {
     const review = currentLoreReview();
     const plan = reviewLorePlan(review);
     if (!plan || plan.counts.conflict || plan.needsChoice || !plan.confirmed) {
         throw new Error(ui().loreReviewMustConfirm);
     }
-    if (plan.needsWriter) throw new Error(ui().loreReviewNeedsWriter);
-    return plan.operations.filter(row => row.action === 'create').map(row => state.lore[row.index]);
+    return { review, plan };
 }
 
 function loreChecks(source) {
@@ -1186,6 +1257,7 @@ function openGrown() {
     state.lore = [];
     state.loreProposals = [];
     state.loreReview = null;
+    if (!state.pendingLoreWrite?.inFlight) state.pendingLoreWrite = null;
     setDraftSize(g.size);
     state.grow = null;
     state.mode = 'weave';
@@ -1238,36 +1310,162 @@ function stageLoreMerge(snapshot, plan) {
     return data;
 }
 
-async function writeLorebook(destination, entries) {
-    const snapshot = await readLoreSnapshot(destination);
-    // The current save UI can create unambiguous entries and skip identical ones.
-    // Updates and shared-book choices need the review controls in PW-12E.
-    const plan = lorePlan.planLoreMerge(snapshot, entries);
-    const changes = plan.operations.filter(row => row.action === 'create');
-    const now = loreDestination();
-    if (now.book !== destination.book || now.source !== destination.source || now.target !== destination.target
-        || now.avatar !== destination.avatar || now.requiresChoice !== destination.requiresChoice || !state.loreOn) {
-        throw new Error(ui().loreDestinationChanged);
-    }
-    if (destination.requiresChoice && plan.operations.some(row => row.action !== 'skip')) {
-        throw new Error(fmt(ui().loreSharedChoiceNeeded, { source: destination.source, book: destination.book }));
-    }
-    if (plan.operations.some(row => row.action === 'conflict')) throw new Error(ui().loreMergeReviewNeeded);
-    if (!changes.length) return null;
-
-    const data = stageLoreMerge(snapshot, plan);
-    await saveWorldInfo(destination.book, data, true);
-    await updateWorldInfoList();
-    const afterSave = loreDestination();
-    if (afterSave.target !== destination.target || afterSave.avatar !== destination.avatar
-        || afterSave.base !== destination.base || afterSave.seedBook !== destination.seedBook
-        || afterSave.linkedBook !== destination.linkedBook) {
-        throw new Error(fmt(ui().loreSavedWithoutLink, { book: destination.book }));
-    }
-    return { book: destination.book, written: changes.length };
+function saveContextKey() {
+    const { avatar, target, base, linkedBook, seedBook } = loreDestination();
+    const review = state.loreReview;
+    return JSON.stringify([
+        avatar, target, base, linkedBook, seedBook, state.branch, state.selectAfter,
+        state.sections, state.loreOn, state.lore, review?.sharedChoice, review?.resolutions, review?.signature,
+        target === 'active' ? power_user.persona_description : null, concreteLang(), settings().thaiSpacing,
+    ]);
 }
 
-function updateActivePersona(text, book) {
+function requireSaveContext(key) {
+    if (saveContextKey() !== key) throw new Error(ui().loreDestinationChanged);
+}
+
+function requireLoreDestination(destination, names, sharedChoice) {
+    if (!lorePlan.sameLoreData(loreDestination(sharedChoice, names), destination)) {
+        throw new Error(ui().loreDestinationChanged);
+    }
+}
+
+function reportLoreChanges(book, before, after) {
+    state.loreDataChanges = { book, changes: lorePlan.loreSnapshotDiff(before, after) };
+    throw new Error(fmt(ui().loreDataChanged, { book }));
+}
+
+async function withSaveDeadline(promise, message) {
+    let timer;
+    try {
+        return await Promise.race([promise, new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(message)), settings().timeoutSec * 1000);
+        })]);
+    } finally { clearTimeout(timer); }
+}
+
+async function finishLoreWrite(attempt, key) {
+    const { book } = attempt.destination;
+    attempt.verified = true;
+    try {
+        await withSaveDeadline(updateWorldInfoList(), ui().loreListStage);
+        if (!Array.isArray(world_names) || !loreNameExists(world_names, book)) throw new Error(ui().loreListStage);
+        requireSaveContext(key);
+    } catch {
+        throw new Error(fmt(ui().loreSavePartial, { book, stage: ui().loreLinkStage }));
+    }
+    return { book, written: attempt.written };
+}
+
+async function persistLoreAttempt(attempt, key) {
+    const { book } = attempt.destination;
+    const message = fmt(ui().loreWriteUncertain, { book });
+    requireSaveContext(key);
+
+    // A timed-out host promise can still complete. Keep one staged payload and
+    // always read the persisted book before allowing another write.
+    attempt.inFlight = true;
+    const write = Promise.resolve().then(() => saveWorldInfo(book, attempt.data, true)).finally(() => {
+        attempt.inFlight = false;
+        worldInfoHost.worldInfoCache?.delete(book);
+    });
+    let observed;
+    try {
+        const result = await withSaveDeadline(write, message);
+        if (result === false || result?.ok === false) throw new Error(message);
+        ({ data: observed } = await readPersistedLore(book));
+    } catch {
+        throw new Error(message);
+    }
+    if (!lorePlan.sameLoreData(attempt.data, observed)) {
+        if (observed) state.loreDataChanges = { book, changes: lorePlan.loreSnapshotDiff(attempt.data, observed) };
+        throw new Error(message);
+    }
+    return finishLoreWrite(attempt, key);
+}
+
+async function resumeLoreWrite(attempt, key) {
+    const { destination } = attempt;
+    if (attempt.key !== key) throw new Error(fmt(ui().loreEarlierSave, { book: destination.book }));
+    let observed;
+    try {
+        ({ data: observed } = await readPersistedLore(destination.book));
+    } catch {
+        throw new Error(fmt(ui().loreWriteUncertain, { book: destination.book }));
+    }
+    requireSaveContext(key);
+    if (lorePlan.sameLoreData(attempt.data, observed)) return finishLoreWrite(attempt, key);
+    const original = destination.book === destination.source ? attempt.snapshot.data : null;
+    if (attempt.verified || !lorePlan.sameLoreData(original, observed)) {
+        reportLoreChanges(destination.book, attempt.verified ? attempt.data : original, observed);
+    }
+    if (attempt.inFlight) throw new Error(fmt(ui().loreWriteUncertain, { book: destination.book }));
+    const fresh = await readLoreSnapshot(destination);
+    requireSaveContext(key);
+    requireLoreDestination(destination, fresh.names, attempt.sharedChoice);
+    if (!lorePlan.sameLoreData(attempt.snapshot.data, fresh.data)) {
+        reportLoreChanges(destination.source || destination.book, attempt.snapshot.data, fresh.data);
+    }
+    return persistLoreAttempt(attempt, key);
+}
+
+async function saveLoreDraft(key) {
+    if (state.pendingLoreWrite) return resumeLoreWrite(state.pendingLoreWrite, key);
+    if (!state.lore.length || state.lastLoreSaveKey === key) return null;
+
+    let plan, reviewed, sharedChoice, destination;
+    if (state.loreReview) {
+        const { review, plan: approved } = confirmedLoreReview();
+        if (!approved.counts.create && !approved.counts.update) return null;
+        reviewed = review.snapshot;
+        sharedChoice = review.sharedChoice;
+        destination = review.destination;
+        plan = approved;
+    } else {
+        const issue = state.lore.flatMap(lorePlan.loreKeyErrors)[0];
+        if (issue) throw new Error(fmt(ui()[issue.code], { key: issue.key ?? '' }));
+        if (state.lore.some(e => e.logic === 'and_any' || e.secondary.length)) {
+            throw new Error(ui().loreReviewMustConfirm);
+        }
+        if (!state.lore.some(e => e.title.trim() && e.content.trim())) return null;
+        destination = loreDestination();
+    }
+
+    const snapshot = await readLoreSnapshot(destination);
+    requireSaveContext(key);
+    requireLoreDestination(destination, snapshot.names, sharedChoice);
+    if (reviewed && !lorePlan.sameLoreData(reviewed.data, snapshot.data)) {
+        reportLoreChanges(destination.source || destination.book, reviewed.data, snapshot.data);
+    }
+    plan ??= lorePlan.planLoreMerge(snapshot, state.lore.filter(e => e.title.trim() && e.content.trim()));
+    const mutations = plan.operations.filter(row => row.action !== 'skip');
+    if (!mutations.length) return null;
+    if (destination.requiresChoice) {
+        throw new Error(fmt(ui().loreSharedChoiceNeeded, { source: destination.source, book: destination.book }));
+    }
+    if (mutations.some(row => row.action === 'conflict')) throw new Error(ui().loreMergeReviewNeeded);
+
+    const staged = stageLoreMerge(snapshot, plan);
+    const attempt = {
+        destination, snapshot, sharedChoice, key, data: JSON.parse(JSON.stringify(staged)),
+        written: mutations.length, inFlight: false, verified: false,
+    };
+    state.pendingLoreWrite = attempt;
+    return persistLoreAttempt(attempt, key);
+}
+
+async function verifyPersonaSave(avatar, text, book) {
+    try {
+        await withSaveDeadline(saveSettings(), ui().lorePersonaStage);
+        const response = await readHostJSON('/api/settings/get', {});
+        const saved = typeof response.settings === 'string' ? JSON.parse(response.settings) : response.settings;
+        const persona = saved?.power_user?.persona_descriptions?.[avatar];
+        if (persona?.description === text && (persona.lorebook ?? '') === book) return;
+    } catch { /* Report that the host did not confirm the persona save. */ }
+    throw new Error(ui().lorePersonaStage);
+}
+
+async function updateActivePersona(text, book) {
     const avatar = user_avatar;
     const descriptors = power_user.persona_descriptions;
     const d = descriptors[avatar] ?? (descriptors[avatar] = { description: '', position: 0, depth: 2, role: 0, lorebook: '', title: '' });
@@ -1277,22 +1475,33 @@ function updateActivePersona(text, book) {
         d.lorebook = book;
         power_user.persona_description_lorebook = book;
     }
-    saveSettingsDebounced();
+    if (book && state.pendingLoreWrite?.verified) state.pendingLoreWrite.key = saveContextKey();
     setPersonaDescription();
+    await verifyPersonaSave(avatar, text, d.lorebook ?? '');
+}
+
+function personaCreationKey(name, branch) {
+    const normalize = text => String(text ?? '').trim().normalize('NFC').toLowerCase();
+    return JSON.stringify([normalize(name), normalize(branch?.title), branch?.fromAvatar ?? '']);
 }
 
 /**
  * Create a persona. With `branch`, it grows out of another one: the stage title goes into the
  * persona's title (two personas share the name, the title tells them apart) and the avatar is copied.
  */
-async function createNewPersona(name, text, book, branch = null) {
+async function createNewPersona(name, text, book, branch, key, creation) {
     const ctx = getContext();
     let cmd = `/persona-create name="${slashEscape(name)}" select=false`;
     if (branch?.title) cmd += ` title="${slashEscape(branch.title)}"`;
     if (branch?.fromAvatar && power_user.personas?.[branch.fromAvatar]) {
         cmd += ` avatar="${slashEscape(`User Avatars/${branch.fromAvatar}`)}" avatarPromptResize=false`;
     }
-    const result = await ctx.executeSlashCommandsWithOptions(cmd, { handleParserErrors: true, handleExecutionErrors: true });
+    state.pendingPersonaCreates.set(creation.key, { book: creation.verifiedBook });
+    const result = await withSaveDeadline(
+        ctx.executeSlashCommandsWithOptions(cmd, { handleParserErrors: true, handleExecutionErrors: true }),
+        ui().lorePersonaCreateUncertain,
+    );
+    requireSaveContext(key);
     const avatarId = String(result?.pipe ?? '').trim();
     const d = power_user.persona_descriptions?.[avatarId];
     if (!avatarId || !d) throw new Error(ui().createFailed);
@@ -1300,58 +1509,79 @@ async function createNewPersona(name, text, book, branch = null) {
     d.description = text;
     if (book) d.lorebook = book;
     if (branch?.title) d.title = branch.title;
-    saveSettingsDebounced();
+    await verifyPersonaSave(avatarId, text, d.lorebook ?? '');
+    requireSaveContext(key);
     await getUserAvatars(true, avatarId);
+    requireSaveContext(key);
     if (state.selectAfter) await setUserAvatar(avatarId);
     return avatarId;
 }
 
 async function save() {
-    await run(async () => {
-        const t = ui();
-        if (state.target === 'new' && !state.name.trim()) throw new Error(t.needName);
-        if (state.target === 'active' && !hasActivePersona()) throw new Error(t.noActive);
+    if (state.busy || state.saving) return;
+    state.saving = true;
+    try {
+        await run(async () => {
+            const t = ui();
+            if (state.target === 'new' && !state.name.trim()) throw new Error(t.needName);
+            if (state.target === 'active' && !hasActivePersona()) throw new Error(t.noActive);
 
-        const name = personaName();
-        const activeText = state.target === 'active' ? String(power_user.persona_description ?? '') : '';
-        const preserveText = activeText.trim() && (!hasSections()
-            || !core.changedKeys(core.parsePersona(activeText), state.sections).length);
-        let text = preserveText ? activeText : finalText();
-        if (!text.trim()) throw new Error(t.nothingToSave);
-        if (!preserveText && settings().thaiSpacing) text = core.fixThaiNameSpacing(text, [name, currentCharName()]);
-
-        let book = '';
-        if (state.loreOn) {
-            const selected = selectedLoreEntries();
-            const issue = selected.flatMap(lorePlan.loreKeyErrors)[0];
-            if (issue) throw new Error(fmt(t[issue.code], { key: issue.key ?? '' }));
-            if (selected.some(e => e.logic === 'and_any' || e.secondary.length)) {
-                throw new Error(t.loreConditionalSaveUnavailable);
+            const name = personaName();
+            const creationKey = state.target === 'new' ? personaCreationKey(name, state.branch) : null;
+            const pending = state.pendingPersonaCreates.get(creationKey);
+            if (pending) {
+                const { book } = pending;
+                throw new Error(book ? fmt(t.loreSavePartial, { book, stage: t.lorePersonaCreateUncertain }) : t.lorePersonaCreateUncertain);
             }
-            const entries = selected.filter(e => e.title.trim() && e.content.trim());
-            if (entries.length) {
-                const saved = await writeLorebook(loreDestination(), entries);
-                if (saved) {
-                    book = saved.book;
-                    state.loreBookCheck = null;
-                    state.loreReview = null;
-                    toastr.success(fmt(t.loreSavedOk, { name: book, n: saved.written }), t.title);
+            const activeText = state.target === 'active' ? String(power_user.persona_description ?? '') : '';
+            const preserveText = activeText.trim() && (!hasSections()
+                || !core.changedKeys(core.parsePersona(activeText), state.sections).length);
+            let text = preserveText ? activeText : finalText();
+            if (!text.trim()) throw new Error(t.nothingToSave);
+            if (!preserveText && settings().thaiSpacing) text = core.fixThaiNameSpacing(text, [name, currentCharName()]);
+
+            const key = saveContextKey();
+            const saved = state.loreOn ? await saveLoreDraft(key) : null;
+            const book = saved?.book ?? '';
+            const active = state.target === 'active';
+            const avatar = user_avatar;
+            try {
+                requireSaveContext(key);
+            } catch (error) {
+                if (saved) throw new Error(fmt(t.loreSavePartial, { book, stage: t.loreLinkStage }));
+                throw error;
+            }
+
+            try {
+                if (active) {
+                    await updateActivePersona(text, book);
+                    try { await eventSource.emit(event_types.PERSONA_UPDATED, avatar); } catch { /* optional */ }
+                    toastr.success(fmt(t.updatedOk, { name }), t.title);
+                } else {
+                    const branch = state.branch;
+                    await createNewPersona(name, text, book || branch?.lorebook || '', branch, key, {
+                        key: creationKey, verifiedBook: book,
+                    });
+                    state.pendingPersonaCreates.delete(creationKey);
+                    toastr.success(fmt(branch ? t.growSaved : t.createdOk, { name, title: branch?.title || t.growDefaultTitle }), t.title);
+                    state.branch = null;
                 }
+            } catch (error) {
+                const attemptedCreation = state.pendingPersonaCreates.has(creationKey);
+                const stage = active ? t.lorePersonaStage : attemptedCreation ? t.lorePersonaCreateUncertain : t.loreLinkStage;
+                if (saved) throw new Error(fmt(t.loreSavePartial, { book, stage }));
+                throw attemptedCreation ? new Error(stage) : error;
             }
-        }
-
-        if (state.target === 'active') {
-            updateActivePersona(text, book);
-            try { await eventSource.emit(event_types.PERSONA_UPDATED, user_avatar); } catch { /* optional */ }
-            toastr.success(fmt(t.updatedOk, { name }), t.title);
-        } else {
-            const branch = state.branch;
-            // A grown persona without new entries keeps the lorebook of the one it grew from.
-            await createNewPersona(name, text, book || branch?.lorebook || '', branch);
-            toastr.success(branch ? fmt(t.growSaved, { name, title: branch.title || t.growDefaultTitle }) : fmt(t.createdOk, { name }), t.title);
-            state.branch = null;
-        }
-    });
+            if (saved) {
+                state.pendingLoreWrite = null;
+                state.loreBookCheck = null;
+                state.loreReview = null;
+                state.loreDataChanges = null;
+                if (active && user_avatar === avatar) state.lastLoreSaveKey = saveContextKey();
+                toastr.success(fmt(t.loreSavedOk, { name: book, n: saved.written }), t.title);
+            }
+        });
+    } finally { state.saving = false; }
 }
 
 async function copyText() {
@@ -1686,7 +1916,7 @@ ${nameBlock(dis)}
         autoLanguage: state.loreOn ? loreKeywordLanguage(concreteLang(), 'auto') : '',
         persona: state.loreOn ? personaName() : '', bookName: review?.destination.book ?? destination.book,
         seedBook: destination.seedBook, review, reviewStale: Boolean(state.loreReview && !review),
-        plan: reviewLorePlan(review),
+        plan: reviewLorePlan(review), dataChanges: state.loreDataChanges,
         sharedSource: destination.requiresChoice ? destination.source : '',
         checks: state.loreOn ? loreChecks(destination.source) : null,
         canCheckBook: Boolean(destination.source),
@@ -2169,6 +2399,7 @@ async function reloadWithFreshFiles() {
 // ---------------------------------------------------------------------------
 
 function onClick(event) {
+    if (state.saving) return;
     const el = event.target.closest('[data-act]');
     if (!el || el.disabled) return;
     const [act, arg] = el.dataset.act.split(':');
@@ -2243,6 +2474,7 @@ function onClick(event) {
 }
 
 function onInput(event) {
+    if (state.saving) return;
     const el = event.target;
     const field = el.dataset?.field;
     if (!field) return;
@@ -2288,6 +2520,7 @@ function onInput(event) {
 }
 
 function onChange(event) {
+    if (state.saving) return;
     const el = event.target;
     const field = el.dataset?.field;
     if (!field) return;
@@ -2379,6 +2612,7 @@ function openWeaver() {
 }
 
 function closeWeaver() {
+    if (state.saving) return;
     if (document.getElementById('pw_overlay')) DIAG.noteClose();
     document.getElementById('pw_overlay')?.remove();
     document.removeEventListener('keydown', onKey);
