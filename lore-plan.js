@@ -449,3 +449,36 @@ export function planLoreMerge(snapshot, selected, resolutions = []) {
     // Result arrays and nested fields can be passed to a review UI without sharing the snapshot.
     return structuredClone({ book: snapshot.book, source: snapshot.source, operations });
 }
+
+/** Compare persisted JSON independently of object property order. */
+export function sameLoreData(left, right) {
+    if (left === right) return true;
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object'
+        || Array.isArray(left) !== Array.isArray(right)) return false;
+    const keys = Object.keys(left);
+    return keys.length === Object.keys(right).length
+        && keys.every(key => Object.hasOwn(right, key) && sameLoreData(left[key], right[key]));
+}
+
+export function loreSnapshotDiff(before, after) {
+    const oldEntries = before?.entries ?? {};
+    const newEntries = after?.entries ?? {};
+    const changes = [];
+    for (const uid of new Set([...Object.keys(oldEntries), ...Object.keys(newEntries)])) {
+        const old = oldEntries[uid];
+        const current = newEntries[uid];
+        if (!old || !current) {
+            changes.push({ uid, before: old, after: current });
+        } else {
+            for (const field of new Set([...Object.keys(old), ...Object.keys(current)])) {
+                if (!sameLoreData(old[field], current[field])) changes.push({ uid, field, before: old[field], after: current[field] });
+            }
+        }
+    }
+    const { entries: oldRows, ...oldMeta } = before ?? {};
+    const { entries: newRows, ...newMeta } = after ?? {};
+    for (const field of new Set([...Object.keys(oldMeta), ...Object.keys(newMeta)])) {
+        if (!sameLoreData(oldMeta[field], newMeta[field])) changes.push({ field, before: oldMeta[field], after: newMeta[field] });
+    }
+    return changes;
+}
