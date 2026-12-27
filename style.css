@@ -251,10 +251,21 @@
     padding: 8px;
     border: 1px solid var(--SmartThemeBorderColor, #444);
     border-radius: var(--pw-r-ctl);
+    overflow-wrap: anywhere;
 }
 
 #pw_overlay .pw-lore-entry .pw-row .text_pole {
     flex: 1 1 auto;
+}
+
+#pw_overlay .pw-lore-checks {
+    margin: 0;
+    padding-inline-start: 1.25em;
+    opacity: 1;
+}
+
+#pw_overlay .pw-lore-key-error {
+    color: var(--pw-danger);
 }
 
 #pw_overlay pre {

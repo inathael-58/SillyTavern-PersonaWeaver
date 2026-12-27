@@ -4,7 +4,7 @@ function stripFences(text) {
     return String(text ?? '').replace(/^[ \t]*```[a-zA-Z]*[ \t]*$/gm, '');
 }
 
-function normalizeKeys(parts) {
+function cleanLegacyKeys(parts) {
     const seen = new Set();
     const keys = [];
     for (const part of parts) {
@@ -19,11 +19,21 @@ function normalizeKeys(parts) {
 }
 
 function readKeys(raw) {
-    return normalizeKeys(String(raw ?? '').split(/[,،、]/));
+    return cleanLegacyKeys(String(raw ?? '').split(/[,،、]/));
 }
 
 export function splitKeys(raw) {
     return readKeys(raw).slice(0, 8);
+}
+
+/** Normalize literal keyword groups without discarding keys beyond the review limit. */
+export function normalizeKeys(input) {
+    const parts = Array.isArray(input) ? input : String(input ?? '').split(/[,،、，]/);
+    return cleanLegacyKeys(parts.map(key => String(key ?? '').normalize('NFC')));
+}
+
+export function isRegexKey(key) {
+    return /^\/.*\/[a-z]*$/i.test(key);
 }
 
 /** Parse `@@ENTRY | Title | key1, key2` followed by content lines. */
@@ -77,8 +87,10 @@ export function resolveKeywordLanguage(value, custom, contentLang, chat = []) {
         const message = chat[i];
         if (message?.is_user !== true || message.is_system || typeof message.mes !== 'string' || !message.mes.trim()) continue;
         const text = message.mes.replace(/\{\{[^{}]*\}\}/g, '');
-        thai += (text.match(/[ก-ฮ]/g) ?? []).length;
-        latin += (text.match(/\p{Script=Latin}/gu) ?? []).length;
+        for (const letter of text.match(/\p{L}/gu) ?? []) {
+            if (/\p{Script=Thai}/u.test(letter)) thai++;
+            else if (/\p{Script=Latin}/u.test(letter)) latin++;
+        }
         sampled++;
     }
     const total = thai + latin;
@@ -88,8 +100,8 @@ export function resolveKeywordLanguage(value, custom, contentLang, chat = []) {
 }
 
 function expansionKeys(text) {
-    const keys = readKeys(text);
-    if (!keys.length || keys.some(key => key.includes('|') || /^\/.*\/[a-z]*$/i.test(key))) return null;
+    const keys = normalizeKeys(text);
+    if (!keys.length || keys.some(key => key.includes('|') || isRegexKey(key))) return null;
     return keys;
 }
 
@@ -133,12 +145,13 @@ export function parseLoreExpansion(raw) {
     return { kind: 'entries', entries: parsed };
 }
 
-/** Preserve unfinished key input for the editor while keeping parsed keys in the draft. */
-export function withPrimaryText(entry, text) {
-    const primary = readKeys(text);
-    const next = { ...entry, primary };
-    if (text === primary.join(', ')) delete next.primaryText;
-    else next.primaryText = text;
+/** Preserve unfinished key input for the editor alongside the normalized list. */
+export function withLoreKeyText(entry, group, text) {
+    const keys = normalizeKeys(text);
+    const field = group + 'Text';
+    const next = { ...entry, [group]: keys };
+    if (text === keys.join(', ')) delete next[field];
+    else next[field] = text;
     return next;
 }
 
@@ -147,16 +160,18 @@ export function restoreLoreDraft(entries) {
     return entries.filter(entry => entry && typeof entry === 'object').map(entry => {
         const draft = {
             title: String(entry.title ?? ''),
-            primary: Array.isArray(entry.primary) ? entry.primary.map(String) : [],
-            secondary: Array.isArray(entry.secondary) ? entry.secondary.map(String) : [],
-            logic: entry.logic === 'and_any' ? 'and_any' : 'primary',
+            primary: Array.isArray(entry.primary) ? normalizeKeys(entry.primary) : [],
+            secondary: Array.isArray(entry.secondary) ? normalizeKeys(entry.secondary) : [],
+            logic: typeof entry.logic === 'string' ? entry.logic : 'primary',
             content: String(entry.content ?? ''),
         };
         if (Array.isArray(entry.primary)) {
-            if (typeof entry.primaryText === 'string') draft.primaryText = entry.primaryText;
+            for (const field of ['primaryText', 'secondaryText']) {
+                if (typeof entry[field] === 'string') draft[field] = entry[field];
+            }
             return draft;
         }
-        return withPrimaryText(draft, String(entry.keysText ?? ''));
+        return withLoreKeyText(draft, 'primary', String(entry.keysText ?? ''));
     });
 }
 
@@ -166,7 +181,7 @@ export function copyLoreDraft(entries) {
 
 export function legacySaveEntries(entries) {
     return entries
-        .map(e => ({ title: e.title.trim(), keys: normalizeKeys(e.primary).slice(0, 8), content: e.content.trim() }))
+        .map(e => ({ title: e.title.trim(), keys: normalizeKeys(e.primary), content: e.content.trim() }))
         .filter(e => e.title && e.keys.length && e.content);
 }
 
@@ -176,5 +191,82 @@ export function loreEntryFields(entry, index = 0) {
         comment: entry.title,
         content: entry.content,
         order: 100 + index,
+    };
+}
+
+const COMMON_KEYS = new Set(['and', 'the', 'you', 'we', 'they', 'thing', 'person', 'อยู่', 'คน', 'เป็น', 'ที่', 'และ', 'หรือ', 'แล้ว']);
+
+function foldedKey(key) {
+    return key.normalize('NFC').toLowerCase();
+}
+
+export function loreKeyErrors(entry) {
+    const primary = normalizeKeys(entry.primary);
+    const secondary = normalizeKeys(entry.secondary);
+    const issues = [];
+    if (!primary.length) issues.push({ code: 'loreMissingPrimary' });
+    if (entry.logic === 'and_any' && !secondary.length) issues.push({ code: 'loreMissingSecondary' });
+    if (entry.logic === 'primary' && secondary.length) issues.push({ code: 'loreUnusedSecondary' });
+    if (entry.logic !== 'primary' && entry.logic !== 'and_any') issues.push({ code: 'loreUnknownLogic' });
+    if (primary.length > 8 || secondary.length > 8) issues.push({ code: 'loreKeyLimit' });
+    for (const key of normalizeKeys([...primary, ...secondary])) {
+        if (isRegexKey(key) || key.includes('|')) issues.push({ code: 'loreLiteralKey', key });
+    }
+    return issues;
+}
+
+/** Check the supplied draft and target book only. SillyTavern evaluates actual triggers. */
+export function checkLoreKeys(entries, {
+    names = [], texts = [], bookEntries = [],
+    segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter('th', { granularity: 'word' }) : null,
+} = {}) {
+    const namesByKey = new Set(normalizeKeys(names).map(foldedKey));
+    const sources = new Map();
+    for (const entry of [...entries, ...bookEntries]) {
+        for (const key of normalizeKeys([...(entry.primary ?? []), ...(entry.secondary ?? [])])) {
+            if (isRegexKey(key)) continue;
+            const id = foldedKey(key);
+            if (!sources.has(id)) sources.set(id, []);
+            sources.get(id).push(entry);
+        }
+    }
+
+    const hasThaiKeys = entries.some(entry =>
+        [...entry.primary, ...entry.secondary].some(key => /\p{Script=Thai}/u.test(key)));
+    const thaiWords = new Set();
+    if (hasThaiKeys && segmenter) {
+        for (const text of [...texts, ...entries.map(entry => entry.content)]) {
+            for (const word of segmenter.segment(String(text ?? '').normalize('NFC'))) {
+                if (word.isWordLike && /\p{Script=Thai}/u.test(word.segment)) thaiWords.add(word.segment);
+            }
+        }
+    }
+
+    return {
+        limitedThaiCheck: hasThaiKeys && !segmenter,
+        entries: entries.map(entry => {
+            const errors = loreKeyErrors(entry);
+            const warnings = [];
+            const primary = new Set(normalizeKeys(entry.primary).map(foldedKey));
+            const secondary = new Set(normalizeKeys(entry.secondary).map(foldedKey));
+            for (const key of normalizeKeys([...entry.primary, ...entry.secondary])) {
+                if (isRegexKey(key)) continue;
+                const id = foldedKey(key);
+                if (namesByKey.has(id) || /^(?:\{\{[^{}]+\}\}|\[\[\s*(?:user|char)\s*\]\])$/i.test(key)) {
+                    warnings.push({ code: 'loreSpeakerKey', key });
+                } else if (COMMON_KEYS.has(id) || /^\p{N}+$/u.test(key) || [...key.replace(/\p{M}/gu, '')].length < 3) {
+                    warnings.push({ code: entry.logic === 'primary' ? 'loreBroadPrimary' : 'loreBroadKey', key });
+                }
+                if (primary.has(id) && secondary.has(id)) warnings.push({ code: 'loreBothGroups', key });
+
+                const others = (sources.get(id) ?? []).filter(source => source !== entry);
+                if (others.length) warnings.push({ code: 'loreSharedKey', key, example: others.map(source => source.title).filter(Boolean).join(', ') });
+                if (/\p{Script=Thai}/u.test(key)) {
+                    const example = [...thaiWords].find(word => word !== key && word.includes(key));
+                    if (example) warnings.push({ code: 'loreThaiSubstring', key, example });
+                }
+            }
+            return { errors, warnings };
+        }),
     };
 }

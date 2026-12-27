@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 import * as core from '../core.js';
 import * as prompts from '../prompts.js';
 import * as lorePlan from '../lore-plan.js';
-import { renderLoreStep } from '../lore-ui.js';
+import { loreAddLabel, loreCheckMarkup, renderLoreStep } from '../lore-ui.js';
 import { detectTruncation, ThinkingOnly } from '../api.js';
 import { STRINGS, fmt, resolveUiLang } from '../i18n.js';
 
@@ -31,18 +31,22 @@ const seed = {
     rules: 'Write one turn at a time.',
 };
 
-function harness({ chat = history, raw = summary, finishReason = '', choice = 'ok', send, draft, characters = [], this_chid = -1 } = {}) {
+function harness({
+    chat = history, raw = summary, finishReason = '', choice = 'ok', send, draft,
+    characters = [], this_chid = -1, worldBooks = {},
+} = {}) {
     const overlay = { innerHTML: '', querySelector: () => null };
     const calls = [];
     const listeners = new Map();
     const requests = [];
     const writes = [];
+    const bookReads = [];
     const store = new Map();
     if (draft) store.set('persona_weaver_draft', JSON.stringify(draft));
     let boot;
     const ctx = {
         extensionUrl: new URL('../index.js', import.meta.url).href,
-        URL, core, SECTION_KEYS: core.SECTION_KEYS, prompts, lorePlan, renderLoreStep, STRINGS, fmt, resolveUiLang, chat,
+        URL, core, SECTION_KEYS: core.SECTION_KEYS, prompts, lorePlan, renderLoreStep, loreAddLabel, loreCheckMarkup, STRINGS, fmt, resolveUiLang, chat,
         characters, this_chid, name1: 'Mira', name2: 'Ren', user_avatar: 'avatar-a',
         power_user: {
             personas: { 'avatar-a': 'Mira', 'avatar-b': 'Mira' },
@@ -61,7 +65,11 @@ function harness({ chat = history, raw = summary, finishReason = '', choice = 'o
             setItem: (key, val) => store.set(key, val),
             removeItem: key => store.delete(key),
         },
-        world_names: [],
+        world_names: Object.keys(worldBooks),
+        loadWorldInfo(book) {
+            bookReads.push(book);
+            return Promise.resolve(structuredClone(worldBooks[book]));
+        },
         createWorldInfoEntry(_book, data) { return data.entries[0] = {}; },
         saveWorldInfo(book, data) { writes.push({ book, data }); },
         updateWorldInfoList() {},
@@ -76,6 +84,7 @@ function harness({ chat = history, raw = summary, finishReason = '', choice = 'o
         document: {
             getElementById: id => id === 'pw_overlay' ? overlay : null,
             querySelectorAll: () => [],
+            querySelector: () => null,
             createElement: () => ({
                 remove() {},
                 querySelector: () => null,
@@ -118,7 +127,7 @@ function harness({ chat = history, raw = summary, finishReason = '', choice = 'o
     const change = (field, value) => onChange({ target: { dataset: { field }, value } });
     const emit = event => listeners.get(event)();
     const input = (field, value) => onInput({ target: { dataset: { field }, value } });
-    return { ctx, state, click, review, calls, overlay, change, emit, input, requests, writes, store };
+    return { ctx, state, click, review, calls, overlay, change, emit, input, requests, writes, bookReads, store };
 }
 
 test('A07: Evolve displays a Moment and full source without enabling application', async () => {
@@ -447,7 +456,8 @@ test('B03: Expand displays both key groups before the user adds one proposal', a
     });
     assert.equal(app.state.loreProposals[1].logic, 'primary');
     assert.match(app.overlay.innerHTML, /&lt;Guild&gt;/);
-    assert.match(app.overlay.innerHTML, /at least one secondary key vault/);
+    assert.match(app.overlay.innerHTML, /at least one secondary key/);
+    assert.match(app.overlay.innerHTML, /data-field="loreProposal:0:secondary" value="vault"/);
     app.click('loreAdd:0');
     assert.equal(app.state.lore[0].logic, 'and_any');
     assert.equal(app.state.loreProposals[0].title, 'Shop');
@@ -553,4 +563,81 @@ test('K05: Expand derives or overrides the key language without sending the samp
     await new Promise(resolve => setImmediate(resolve));
     assert.match(custom.calls[0].prompt, /trigger keys in es-419\./);
     assert.match(custom.overlay.innerHTML, autoThaiOption);
+});
+
+test('K04/K06: Step 4 updates warnings as keys are edited and blocks invalid proposals', () => {
+    const draft = { name: 'มาลี', loreOn: true, notes: 'เขาพยายามอีกครั้ง',
+        loreProposals: [
+            { title: 'Medicine', primary: ['มาลี', 'ยา'], secondary: [], logic: 'and_any', content: 'A note.' },
+        ],
+    };
+    const app = harness({ draft });
+    app.click('tab:weave');
+    assert.match(app.overlay.innerHTML, /Enter at least one secondary key/);
+    assert.match(app.overlay.innerHTML, /“มาลี” is a speaker name/);
+    assert.match(app.overlay.innerHTML, /“ยา” is part of “พยายาม”/);
+    assert.match(app.overlay.innerHTML, /data-act="loreAdd:0" disabled/);
+    app.click('loreAdd:0');
+    assert.equal(app.state.lore.length, 0);
+
+    const button = { disabled: true };
+    const pane = {
+        dataset: { loreCheck: 'loreProposal:0' },
+        closest: () => ({ querySelector: () => button }),
+    };
+    app.ctx.document.querySelectorAll = selector => selector.includes('[data-lore-check]') ? [pane] : [];
+    const rendered = app.overlay.innerHTML;
+    app.input('loreProposal:0:secondary', 'ยา, ');
+    assert.equal(app.overlay.innerHTML, rendered);
+    assert.match(pane.innerHTML, /“ยา” is in both groups/);
+    assert.equal(button.disabled, false);
+    assert.equal(button.textContent, 'Add to draft with warnings');
+
+    app.change('loreProposal:0:logic', 'primary');
+    assert.match(app.overlay.innerHTML, /Clear the secondary keys/);
+    assert.match(app.overlay.innerHTML, /value="ยา, "/);
+    app.click('loreAdd:0');
+    assert.equal(app.state.lore.length, 0);
+    app.input('loreProposal:0:secondary', '');
+    app.click('loreAdd:0');
+    assert.deepEqual(app.state.lore[0].primary, ['มาลี', 'ยา']);
+    assert.deepEqual(app.state.lore[0].secondary, []);
+    assert.deepEqual(app.calls, []);
+    assert.deepEqual(app.bookReads, []);
+    assert.deepEqual(app.writes, []);
+});
+
+test('K06: check the target lorebook on request and protect its existing regex entries', async () => {
+    const regex = { comment: 'Existing regex', key: ['/ledger/i'], keysecondary: [] };
+    const worldBooks = {
+        'PW - Mira': { entries: { 42: regex, 43: { comment: 'The old ledger', key: ['ledger'] } } },
+        'Unrelated book': { entries: { 0: { comment: 'No access needed', key: ['ledger'] } } },
+    };
+    const draft = { name: 'Mira', target: 'active', loreOn: true, sections: seed,
+        lore: [{ title: 'Existing regex', primary: ['ledger'], content: 'An overwrite would lose its regex.' }],
+    };
+    const app = harness({ draft, worldBooks });
+    app.click('tab:weave');
+    assert.deepEqual(app.bookReads, []);
+    app.click('loreCheckBook');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(app.bookReads, ['PW - Mira']);
+    assert.match(app.overlay.innerHTML, /“ledger” also appears in The old ledger/);
+    assert.doesNotMatch(app.overlay.innerHTML, /No access needed/);
+    assert.deepEqual(app.writes, []);
+
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.state.lastError, /uses a regular expression/);
+    assert.deepEqual(app.writes, []);
+    assert.deepEqual(regex.key, ['/ledger/i']);
+
+    app.input('lore:0:title', 'New entry');
+    app.input('lore:0:keys', 'a,b,c,d,e,f,g,h,i');
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(app.state.lastError, /eight keys or fewer/);
+    assert.equal(app.state.lore[0].primary.length, 9);
+    assert.deepEqual(app.writes, []);
+    assert.deepEqual(app.calls, []);
 });
