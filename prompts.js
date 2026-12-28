@@ -5,9 +5,10 @@
 // The persona is sent on every turn, so every block is written to a size budget (core.SIZES).
 // The editor checks model output against the requested line caps before applying it.
 
-import { SECTION_KEYS, LABELS, maskMacros, formatStats, freedomKey, sizeSpec, ideaSplit, NAMES_PER_BATCH } from './core.js';
+import { SECTION_KEYS, LABELS, maskMacros, formatStats, freedomKey, sizeSpec, ideaSplit, NAMES_PER_BATCH,
+    isCrossScriptPersonaName, readThaiCallName, THAI_CALL_NAME_LABEL, THAI_CALL_NAME_REPLY } from './core.js';
 
-const PRINCIPLES = `You are a character-writing editor for a roleplay platform. You write persona sheets for the PLAYER's character, called [[user]] in the sheet. Another AI reads the sheet on EVERY turn to roleplay with [[user]] or to write [[user]]'s turns, so every line must earn its place.
+const PRINCIPLES = `You are a character-writing editor for a roleplay platform. You write persona sheets for the PLAYER's character, identified as [[user]] in the prompt. Another AI reads the sheet on EVERY turn to roleplay with [[user]] or to write [[user]]'s turns, so every line must earn its place.
 
 What makes a persona strong:
 - Use a present motive, habit or trade-off to explain behavior. Leave room for more than one believable response. Show a life outside the main relationship through an ordinary pleasure, skill or flaw when supported.
@@ -20,9 +21,9 @@ How to stay compact without losing depth:
 - Use compact, world-rooted specificity: cut filler, throat-clearing, and generic adjective lists, while keeping concrete in-world nouns, materials, customs, and costs.
 - Each fact appears once in the whole sheet. Never restate in one block what another block already says.
 - No "they are a person who", no explaining what a line means.
-- No preamble, commentary, markdown, headings or bullet symbols.
+- No preamble, commentary, markdown, headings or bullet symbols.`;
 
-Always write [[user]] and [[char]] exactly like that, in double square brackets, never as a name, wherever the sheet refers to those two characters.`;
+const SPEAKER_MACROS = 'Always write [[user]] and [[char]] exactly like that, in double square brackets, never as a name, wherever the sheet refers to those two characters.';
 
 const MOODS = ['angry', 'affectionate', 'lying or deflecting', 'casual', 'embarrassed'];
 
@@ -77,13 +78,16 @@ export function cadenceWorldBlock(cadenceCtx) {
 }
 
 const WORLD_CARD_HINT_RE = /\b(game master|gm|narrator|rpg|world\s+card|sandbox|simulator|storyteller)\b|ผู้บรรยาย|ผู้ดำเนินเรื่อง/i;
+const GROUP_CARD_NAME_RE = /\b(squad|unit|group|ensemble)\b|(?:^|\s)(?:กองร้อย|กองพล|หมู่รบ|หน่วยปฏิบัติการ|กลุ่มตัวละคร)/i;
+const GROUP_CARD_TEXT_RE = /\b(?:squad|unit|group|ensemble|multi[- ]character) card\b|\b(?:this|the) card (?:plays|portrays|represents) (?:a |an |the )?(?:squad|group|unit|ensemble|multiple characters)\b/i;
 
 /** True when Cadence marks the card as a world/narrator card or the card text clearly signals one. */
 export function isWorldCard(charCard, cadenceCtx) {
     if (cadenceCtx?.cardKind === 'world') return true;
     if (cadenceCtx?.cardKind === 'character' && cadenceCtx?.hasPreflight) return false;
-    const probe = `${charCard?.name ?? ''} ${String(charCard?.text ?? '').slice(0, 400)}`;
-    return WORLD_CARD_HINT_RE.test(probe);
+    const name = charCard?.name ?? '';
+    const text = String(charCard?.text ?? '').slice(0, 400);
+    return WORLD_CARD_HINT_RE.test(`${name} ${text}`) || GROUP_CARD_NAME_RE.test(name) || GROUP_CARD_TEXT_RE.test(text);
 }
 
 const FREEDOM_RULES = {
@@ -134,8 +138,14 @@ function budgetLine(size) {
     return `SIZE BUDGET: the whole sheet, all blocks together, must stay under about ${sizeSpec(size).tokens} tokens. Stay compact by cutting filler and generic phrasing, while keeping concrete world-rooted details.`;
 }
 
-export function languageRule(lang) {
+export function languageRule(lang, { thaiCallName = false, worldLore = false } = {}) {
     if (lang === 'th') {
+        if (thaiCallName || worldLore) {
+            const retainedMacro = !thaiCallName ? '[[user]]' : !worldLore ? '[[char]]' : '';
+            return 'Write in natural, vivid Thai with short clauses. Follow natural Thai spacing. Separate any retained Latin name from adjacent Thai text.'
+                + (retainedMacro ? ` Write ${retainedMacro} without added spaces next to Thai text.` : '')
+                + ' Names, places and customs still follow the card’s setting.';
+        }
         return 'Write in natural, vivid Thai, the way a Thai novelist would, not a translation. Word limits are approximate for Thai: keep clauses short. Do NOT put a space directly before or after [[user]], [[char]] or any character name when it touches Thai text: write "ไป[[user]]ที่" and never "ไป [[user]] ที่". Writing in Thai does not make the world Thai: names, places and customs still follow [[char]]\'s setting.';
     }
     if (lang === 'en') return 'Write in natural English.';
@@ -148,14 +158,33 @@ export function languageRule(lang) {
  */
 export const NOT_A_CLUE = 'The author may write notes in their own language (Thai, for example). That language says nothing about [[user]]: [[user]]\'s nationality, ethnicity, culture, names, places, food and customs come from [[char]]\'s world as the card shows it, never from the language the notes are written in. Make [[user]] come from somewhere else only when the notes or the card say so in words.';
 
-function systemFor(lang, freedom, task) {
+function systemFor(lang, freedom, task, { thaiCallName = false, worldLore = false } = {}) {
+    const speakerRule = thaiCallName || worldLore ? [
+        thaiCallName ? '[[user]] identifies the persona in the input. Use the Thai call name in generated prose. Never copy [[user]] or the Latin Persona Name into Thai narration or dialogue.'
+            : 'Use [[user]] for references to the persona, exactly in double square brackets.',
+        worldLore ? 'Treat the card as a setting or cast. Do not use [[char]] as a singular actor or copy it into Lorebook titles or bodies. Use natural references to the relevant group, faction, or individual NPCs from context.'
+            : 'Use [[char]] exactly in double square brackets for the other character.',
+    ].join(' ') : SPEAKER_MACROS;
     return [
-        PRINCIPLES,
+        `${PRINCIPLES}\n\n${speakerRule}`,
         NOT_A_CLUE,
-        languageRule(lang),
+        languageRule(lang, { thaiCallName, worldLore }),
         freedomRule(freedom, task),
         'If the chosen premise directly contradicts the author’s latest explicit instructions, return only <<CONFLICT>> with a short description of the conflict and <</CONFLICT>>. This takes precedence over the requested output format. Do not invent a reconciliation.',
     ].join('\n\n');
+}
+
+function thaiPersonaNaming(name, lang, callName, sections, { writesCore = false, mayWriteCore = false } = {}) {
+    if (!isCrossScriptPersonaName(name, lang)) return { naming: '', replyPrefix: '' };
+    const chosen = String(callName ?? '').trim() || readThaiCallName(sections?.core);
+    const choice = chosen ? `Use exactly "${maskMacros(chosen)}" as the Thai call name.`
+        : `Choose one Thai transliteration of the given name in "${maskMacros(name)}" as the short call name. Use the given name only and keep its original cultural identity.`;
+    const coreRule = writesCore || mayWriteCore
+        ? ` ${writesCore ? 'In CORE' : 'If proposing a CORE replacement'}, add the line "${THAI_CALL_NAME_LABEL}: <Thai call name> — ใช้ชื่อนี้ในบทบรรยายและบทสนทนาภาษาไทย". You may identify the persona by full name separately in CORE.` : '';
+    return {
+        naming: `THAI CALL NAME: ${choice} Use the same spelling in all generated Thai narration and dialogue, including every layer or Lorebook entry you write. Keep the SillyTavern Persona Name intact.${coreRule}`,
+        replyPrefix: !chosen && !writesCore ? `${THAI_CALL_NAME_REPLY} | <Thai call name>\n` : '',
+    };
 }
 
 function blockFormat(keys) {
@@ -186,10 +215,9 @@ function roleBlock(charCard) {
     return `[[user]]'S ROLE, FIXED BY THE CARD (hard canon: the persona lives INSIDE this role and never replaces or contradicts it: same origin, status, condition, teacher, belongings and situation. Develop the person within the role only as evidence and the freedom setting allow. Anything the card says [[user]] does not know stays unknown to [[user]]: never state it, never let the persona know it):\n${maskMacros(role)}`;
 }
 
-export function charBlock(charCard, premise, cadenceCtx) {
+export function charBlock(charCard, premise, cadenceCtx, worldCard = isWorldCard(charCard, cadenceCtx)) {
     if (!charCard?.text && !charCard?.greeting && !charCard?.role && !charCard?.constantLore) return '';
     const parts = [];
-    const worldCard = isWorldCard(charCard, cadenceCtx);
     const rb = roleBlock(charCard);
     if (rb) parts.push(rb);
     if (charCard.text) {
@@ -273,15 +301,17 @@ function notesText(notes, charCard, premise) {
  * @param {{name:string,text:string}} [p.charCard]
  * @param {string} [p.styleNotes] extra evidence, e.g. style statistics
  */
-export function buildWeavePrompt({ freedom, keys = SECTION_KEYS, lang, size, name, notes, sections, charCard, styleNotes, premise, gender, pronouns, nameInfo, withNames = false, worldNames = '', nameSource = 'mix', nameScript = '', cadenceCtx = null }) {
+export function buildWeavePrompt({ freedom, keys = SECTION_KEYS, lang, size, name, callName, notes, sections, charCard, styleNotes, premise, gender, pronouns, nameInfo, withNames = false, worldNames = '', nameSource = 'mix', nameScript = '', cadenceCtx = null }) {
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
     const partial = keys.length < SECTION_KEYS.length;
     const worldCard = isWorldCard(charCard, cadenceCtx);
     const writingStyle = cadenceCtx?.toggles?.writingStyle || '';
     const specs = blockSpecs(size, { worldCard, writingStyle });
     const hasPremise = Boolean(String(premise ?? '').trim());
+    const { naming, replyPrefix } = thaiPersonaNaming(name, lang, callName, sections, { writesCore: keys.includes('core') });
 
     const parts = [`PERSONA NAME: ${maskMacros(name || '(unnamed)')}`];
+    if (naming) parts.push(naming);
     const id = identityBlock(gender, pronouns, lang);
     if (id) parts.push(id);
     const cw = cadenceWorldBlock(cadenceCtx);
@@ -314,10 +344,10 @@ export function buildWeavePrompt({ freedom, keys = SECTION_KEYS, lang, size, nam
         + `${withNames ? `${namesSpec({ source: nameSource, hasWorld: Boolean(wb), script: nameScript, example: charCard?.name, cadenceCtx })} The NAMES block does not count toward the size budget.\n` : ''}`
         + `\n${budgetLine(size)}\n\n`
         + 'Use an empty tag pair for any requested layer with no supported proposal.\n\n'
-        + `Output exactly this format and nothing else:\n${blockFormat(outKeys)}`,
+        + `Output exactly this format and nothing else:\n${replyPrefix}${blockFormat(outKeys)}`,
     );
 
-    return { systemPrompt: systemFor(lang, freedom, 'weave'), prompt: parts.join('\n\n') };
+    return { systemPrompt: systemFor(lang, freedom, 'weave', { thaiCallName: Boolean(naming) }), prompt: parts.join('\n\n') };
 }
 
 /** How the names should be sourced. */
@@ -597,7 +627,7 @@ export function buildMinePrompt({ freedom, lang, size, name, transcript, stats, 
 }
 
 /** Output contract shared by Adjust and Grow. */
-function evidenceOutput({ grow = false, hasFocus = false } = {}) {
+function evidenceOutput({ grow = false, hasFocus = false, replyPrefix = '' } = {}) {
     return [
         'Propose a whole replacement only for a layer with supported Pattern or Change evidence. Keep every still-true fact; do not copy unchanged layers or rewrite for style.',
         'Each EVIDENCE line must be: section | level | refs | claim. Use the lowercase section key and level, comma-separated IDs from the supplied lines, and a short explanation with the exact scope of the evidence. List every claim needed to support the proposed layer. Never invent IDs.',
@@ -606,10 +636,11 @@ function evidenceOutput({ grow = false, hasFocus = false } = {}) {
         '- change: a complete player line explicitly establishes the new fact or lasting change.'
             + (hasFocus ? ' You may cite focus only for a fact the author explicitly confirms there. A topic or request to explore a possibility alone supports no change.' : ''),
         'Other characters, clipped lines, and background material cannot establish Pattern or Change. If the evidence for a layer conflicts, report the conflict as moment, citing both sides, and omit that replacement. Do not infer future feelings or reveal GM-only facts.',
-        'Output only tagged blocks. Include only the layer blocks with supported proposals, then EVIDENCE, then '
+        (replyPrefix ? 'If proposing a replacement layer, begin with the call-name line shown below. Then output tagged blocks. ' : 'Output only tagged blocks. ')
+            + 'Include only the layer blocks with supported proposals, then EVIDENCE, then '
             + (grow ? 'a short TITLE for the new stage if any layer changed, then ' : '')
             + 'a non-empty SUMMARY. If nothing changed, SUMMARY alone is valid; include EVIDENCE only if there is context worth reviewing.',
-        blockFormat(['tension', 'evidence', ...(grow ? ['title'] : []), 'summary'])
+        replyPrefix + blockFormat(['tension', 'evidence', ...(grow ? ['title'] : []), 'summary'])
             .replace('(tension content)', '(example layer; include only changed layers)')
             .replace('(evidence content)', 'section | level | refs | claim')
             .replace('(title content)', '(2–5 words, no quotes or persona name)')
@@ -639,15 +670,17 @@ export function buildEvolvePrompt({ freedom, lang, size, name, sections, transcr
 }
 
 /** Grow: propose the next stage as changes to the seed the editor will copy. */
-export function buildGrowPrompt({ freedom, lang, size, name, sections, transcript, focus, notes, charCard, premise, gender, pronouns, nameInfo, cadenceCtx = null }) {
+export function buildGrowPrompt({ freedom, lang, size, name, callName, sections, transcript, focus, notes, charCard, premise, gender, pronouns, nameInfo, cadenceCtx = null }) {
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
     const specs = blockSpecs(size, {
         worldCard: isWorldCard(charCard, cadenceCtx),
         writingStyle: cadenceCtx?.toggles?.writingStyle,
         task: 'grow',
     });
+    const { naming, replyPrefix } = thaiPersonaNaming(name, lang, callName, sections, { mayWriteCore: true });
     const parts = [
         `PERSONA NAME (stays the same): ${maskMacros(name || '(unnamed)')}`,
+        naming,
         identityBlock(gender, pronouns, lang),
         cadenceWorldBlock(cadenceCtx),
         premiseBlock(premise, roleLocked(charCard)),
@@ -662,17 +695,19 @@ export function buildGrowPrompt({ freedom, lang, size, name, sections, transcrip
         transcript ? 'SAMPLES: keep seed lines that still fit; quote or condense the player’s own lines where they illustrate a supported change.' : '',
         Object.values(specs).join('\n'),
         budgetLine(size),
-        evidenceOutput({ grow: true, hasFocus: Boolean(focus) }),
+        evidenceOutput({ grow: true, hasFocus: Boolean(focus), replyPrefix }),
     ];
-    return { systemPrompt: systemFor(lang, freedom, 'grow'), prompt: parts.filter(Boolean).join('\n\n') };
+    return { systemPrompt: systemFor(lang, freedom, 'grow', { thaiCallName: Boolean(naming) }), prompt: parts.filter(Boolean).join('\n\n') };
 }
 
 /** Lore: expand supported detail in optional keyword-triggered entries. */
-export function buildLorePrompt({ freedom, lang, size, name, notes, sections, charCard, premise, gender, pronouns, nameInfo, cadenceCtx = null, keywordLanguage }) {
+export function buildLorePrompt({ freedom, lang, size, name, callName, notes, sections, charCard, premise, gender, pronouns, nameInfo, cadenceCtx = null, keywordLanguage, worldCard = isWorldCard(charCard, cadenceCtx) }) {
     const draft = draftText(sections, lang === 'auto' ? 'en' : lang);
     const words = { lean: '30-70', standard: '40-90', rich: '50-120' }[size] ?? '30-70';
     const hasPremise = Boolean(String(premise ?? '').trim());
+    const { naming, replyPrefix } = thaiPersonaNaming(name, lang, callName, sections);
     const parts = [`PERSONA NAME: ${maskMacros(name || '(unnamed)')}`];
+    if (naming) parts.push(naming);
     const id = identityBlock(gender, pronouns, lang);
     if (id) parts.push(id);
     const cw = cadenceWorldBlock(cadenceCtx);
@@ -682,8 +717,12 @@ export function buildLorePrompt({ freedom, lang, size, name, notes, sections, ch
     if (nib) parts.push(`${nib}\nOne entry may tell where the name comes from: when its origin is established and useful in play.`);
     parts.push(`AUTHOR'S ROUGH NOTES:\n${notesText(notes, null, premise)}`);
     if (draft) parts.push(`CURRENT PERSONA SHEET (always in the prompt, so do not repeat its content, but every entry must agree with it${hasPremise ? ' and with the PREMISE; if they disagree, the premise wins' : ''}):\n${maskMacros(draft)}`);
-    const cc = charBlock(charCard, premise, cadenceCtx);
-    if (cc) parts.push(`${cc}\n(Background only: use it to place [[user]] in [[char]]'s world, never as the subject of an entry.)`);
+    const cc = charBlock(charCard, premise, cadenceCtx, worldCard);
+    if (cc) parts.push(`${cc}\n(Background only: use it to ground the persona in the setting. The persona is the subject of each entry.)`);
+    if (worldCard && lang === 'th') parts.push('For Thai entry prose, use natural references such as สมาชิกในหน่วย or คนรอบข้าง when these fit, or use the named NPC who actually acts.');
+    if (lang === 'th' || /\bThai\b/i.test(keywordLanguage ?? '')) {
+        parts.push('THAI TRIGGER KEYS: Thai matching can fire inside unrelated words. Avoid bare one-syllable or high-collision primary keys such as กรง, ชื่อ, หู, ตา, มือ, หน้า, ใจ, ตัว, คน, งาน. Prefer specific compounds or concrete scene phrases such as กรงขัง, ศูนย์วิจัย, นามแฝง, แพทย์สนาม, or สารคัดหลั่ง. If a short or setting-ubiquitous key such as หู, หาง, ชื่อ, ผู้ติดเชื้อ, or เลือด is necessary, require Selective AND (selective: true with non-empty keysecondary) using @@AND_ANY. Choose distinct secondary terms that narrow the match to the persona’s actual situation.');
+    }
     parts.push(
         'Suggest up to 6 keyword-triggered entries specific to [[user]], only when the material is useful in play and suitable to surface in context. Keep the always-on sheet intact.\n'
         + (hasPremise
@@ -693,7 +732,7 @@ export function buildLorePrompt({ freedom, lang, size, name, notes, sections, ch
         + 'Use 1–8 literal primary keys, comma separated. Add 1–8 secondary keys only when at least one is needed along with a primary key. Do not use regex or put commas or pipes inside keys. Keep private GM information out of the title, keys and content.\n'
         + `Give each entry a short title and ${words} words in third person about [[user]]. Describe established details or past events. Leave future choices and outcomes open.\n\n`
         + 'Output exactly this format and nothing else. Omit the @@AND_ANY line entirely when secondary keys are unnecessary:\n'
-        + '@@ENTRY | Title | primary key one, primary key two\n@@AND_ANY | secondary key one\n(content)\n\nIf you have no suitable entries, output only @@NONE.',
+        + `${replyPrefix}@@ENTRY | Title | primary key one, primary key two\n@@AND_ANY | secondary key one\n(content)\n\nIf you have no suitable entries, output only @@NONE.`,
     );
-    return { systemPrompt: systemFor(lang, freedom, 'lore'), prompt: parts.join('\n\n') };
+    return { systemPrompt: systemFor(lang, freedom, 'lore', { thaiCallName: Boolean(naming), worldLore: worldCard }), prompt: parts.join('\n\n') };
 }

@@ -6,9 +6,95 @@ import {
     buildTranscript, styleStats, loreBookName, loreEntryFields, estimateTokens,
     FREEDOM_LEVELS, freedomKey, SIZES, sizeKey, sizeSpec, capLines, fitLayer, newerVersion, parseIdeas, mergeIdeas, ideaSplit, LABELS,
     parseNameLines, mergeNames, worldNameList, NAMES_PER_BATCH, extractUserRole, scriptOf, namingScript, keepNamesInScript, worldNamesInScript,
+    isCrossScriptPersonaName, normalizeMacroSpacingInThai, readThaiCallName, splitThaiCallNameReply, tidyGeneratedProse,
 } from '../core.js';
-import { buildWeavePrompt, buildGrowPrompt, buildMinePrompt, buildEvolvePrompt, buildLorePrompt, buildCondensePrompt, blockSpecs, buildIdeasPrompt, genderRule, buildNamesPrompt, buildNameMeaningPrompt, buildNameGimmickPrompt } from '../prompts.js';
+import { buildWeavePrompt, buildGrowPrompt, buildMinePrompt, buildEvolvePrompt, buildLorePrompt, buildCondensePrompt, blockSpecs, buildIdeasPrompt, genderRule, buildNamesPrompt, buildNameMeaningPrompt, buildNameGimmickPrompt, isWorldCard } from '../prompts.js';
+import { checkLoreKeys, findRiskyThaiKeys, parseLoreExpansion } from '../lore-plan.js';
 import { STRINGS, fmt, resolveUiLang } from '../i18n.js';
+
+test('#44: detect Latin names in Thai and preserve the same-script macro path', () => {
+    for (const name of ['Astrid Brandt', 'Élena', 'Jörg']) assert.ok(isCrossScriptPersonaName(name, 'th'));
+    for (const name of ['', '123', 'แอสทริด', 'Astrid แอสทริด', '雪']) assert.ok(!isCrossScriptPersonaName(name, 'th'));
+    assert.ok(!isCrossScriptPersonaName('Astrid Brandt', 'en'));
+
+    const text = 'บนตัว[[user]]ไม่ได้อยู่กับ[[char]]';
+    assert.equal(tidyGeneratedProse(text, { name: 'Astrid Brandt', lang: 'th', callName: 'แอสทริด', thaiSpacing: true }), 'บนตัวแอสทริดไม่ได้อยู่กับ{{char}}');
+    assert.equal(tidyGeneratedProse(text, { name: 'Astrid Brandt', lang: 'th', thaiSpacing: true }), 'บนตัว {{user}} ไม่ได้อยู่กับ{{char}}');
+    assert.equal(tidyGeneratedProse('พบ [[user]] ที่บ้าน', { name: 'แอสทริด', lang: 'th', thaiSpacing: true }), 'พบ{{user}}ที่บ้าน');
+    assert.equal(tidyGeneratedProse('[[user]] met [[char]].', { name: 'Astrid Brandt', lang: 'en' }), '{{user}} met {{char}}.');
+    assert.equal(normalizeMacroSpacingInThai('ก{{USER}}ข {{user}} ค\n{{user}}!'), 'ก {{USER}} ข {{user}} ค\n{{user}}!');
+});
+
+test('#44: full Weave, scoped Weave, Grow and Lore agree on the Thai call name', () => {
+    const input = { lang: 'th', name: 'Astrid Brandt', notes: '[[user]] เป็นนักวิจัย' };
+    const known = { ...input, callName: 'แอสทริด' };
+    const full = buildWeavePrompt(known);
+    const scoped = buildWeavePrompt({ ...known, keys: ['voice'] });
+    const grow = buildGrowPrompt(known);
+    const lore = buildLorePrompt(known);
+    for (const p of [full, scoped, grow, lore]) {
+        assert.match(p.prompt, /Use exactly "แอสทริด"/);
+        assert.match(p.systemPrompt, /Never copy \[\[user\]\]/);
+        assert.doesNotMatch(p.systemPrompt, /Always write \[\[user\]\] and \[\[char\]\]|\{\{user\}\}/);
+    }
+    assert.match(full.prompt, /In CORE, add the line "ชื่อเรียกในเรื่อง:/);
+    assert.match(grow.prompt, /If proposing a CORE replacement, add the line "ชื่อเรียกในเรื่อง:/);
+    assert.doesNotMatch(scoped.prompt, /add the line "ชื่อเรียกในเรื่อง:/);
+
+    assert.match(buildWeavePrompt(input).prompt, /Choose one Thai transliteration of the given name in "Astrid Brandt"/);
+    assert.match(buildWeavePrompt({ ...input, keys: ['voice'] }).prompt, /@@CALL_NAME \| <Thai call name>/);
+    assert.match(buildGrowPrompt(input).prompt, /@@CALL_NAME \| <Thai call name>/);
+    assert.match(buildLorePrompt(input).prompt, /@@CALL_NAME \| <Thai call name>/);
+    const core = 'นักวิจัย\nชื่อเรียกในเรื่อง: แอสทริด — ใช้ชื่อนี้ในบทบรรยายและบทสนทนาภาษาไทย';
+    assert.equal(readThaiCallName(core), 'แอสทริด');
+    assert.equal(readThaiCallName('ชื่อเรียกในเรื่อง: Astrid'), '');
+    assert.match(buildLorePrompt({ ...input, sections: { core } }).prompt, /Use exactly "แอสทริด"/);
+    assert.doesNotMatch(buildLorePrompt({ ...input, sections: { core } }).prompt, /@@CALL_NAME/);
+    const raw = '```text\r\n@@CALL_NAME | แอสทริด\r\n@@ENTRY | งานวิจัย | ศูนย์วิจัย\r\nแอสทริดเป็นนักวิจัย\r\n```';
+    const reply = splitThaiCallNameReply(raw);
+    assert.equal(reply.callName, 'แอสทริด');
+    assert.equal(parseLoreExpansion(reply.text).kind, 'entries');
+    assert.deepEqual(splitThaiCallNameReply('@@NONE'), { text: '@@NONE', callName: '' });
+    for (const same of [{ lang: 'en', name: 'Astrid Brandt' }, { lang: 'th', name: 'แอสทริด' }]) {
+        const p = buildWeavePrompt({ ...same, callName: 'ชื่ออื่น' });
+        assert.match(p.systemPrompt, /Always write \[\[user\]\] and \[\[char\]\]/);
+        assert.doesNotMatch(p.prompt, /THAI CALL NAME/);
+    }
+});
+
+test('#45: warn about ungated short or broad Thai primary keys without blocking save', () => {
+    const risky = ['กรง', 'ชื่อ', 'หู', 'ผู้ติดเชื้อ', 'ยา'];
+    const primary = [...risky, 'กรงขัง', 'ศูนย์วิจัย', 'ear'];
+    assert.deepEqual(findRiskyThaiKeys({ primary, logic: 'primary' }), risky);
+    assert.deepEqual(findRiskyThaiKeys({ primary, logic: 'and_any', secondary: ['ซ่อน'] }), []);
+    assert.deepEqual(findRiskyThaiKeys({ primary, logic: 'and_any', secondary: [' '] }), risky);
+    assert.deepEqual(findRiskyThaiKeys({ key: primary, keysecondary: ['พราง'], selective: true }), []);
+    assert.deepEqual(findRiskyThaiKeys({ key: primary, keysecondary: ['พราง'], selective: false }), risky);
+    const checked = checkLoreKeys([{ primary, logic: 'primary', secondary: [] }], { segmenter: null });
+    assert.deepEqual(checked.entries[0].errors, []);
+    assert.deepEqual(checked.entries[0].warnings.filter(w => w.code === 'loreBroadPrimary').map(w => w.key), risky);
+});
+
+test('#45: Lore prompts narrow Thai triggers and use the cast on World and Squad cards', () => {
+    const squad = { name: 'Umbra Unit', text: 'Ulric and Shen lead the rescue.' };
+    const solo = { name: 'Ulric', text: 'A soldier serving in a squad.' };
+    assert.equal(isWorldCard(squad), true);
+    assert.equal(isWorldCard(solo), false);
+    assert.equal(isWorldCard(solo, { cardKind: 'world' }), true);
+    for (const options of [{ charCard: squad }, { charCard: solo, cadenceCtx: { cardKind: 'world' } }, { charCard: solo, worldCard: true }]) {
+        const p = buildLorePrompt({ lang: 'th', ...options });
+        assert.match(p.systemPrompt, /Do not use \[\[char\]\] as a singular actor/);
+        assert.doesNotMatch(p.systemPrompt, /Always write \[\[user\]\] and \[\[char\]\]/);
+        assert.match(p.prompt, /สมาชิกในหน่วย/);
+        assert.match(p.prompt, /Avoid bare one-syllable or high-collision primary keys/);
+        assert.match(p.prompt, /specific compounds.*กรงขัง.*ศูนย์วิจัย/);
+        assert.match(p.prompt, /Selective AND \(selective: true with non-empty keysecondary\) using @@AND_ANY/);
+    }
+    const standard = buildLorePrompt({ lang: 'th', charCard: solo });
+    assert.match(standard.systemPrompt, /Always write \[\[user\]\] and \[\[char\]\]/);
+    assert.doesNotMatch(standard.systemPrompt, /singular actor/);
+    assert.doesNotMatch(buildLorePrompt({ lang: 'en', charCard: solo }).prompt, /THAI TRIGGER KEYS/);
+});
 
 test('i18n: every language has exactly the same keys, none empty, same placeholders', () => {
     const base = Object.keys(STRINGS.en).sort();

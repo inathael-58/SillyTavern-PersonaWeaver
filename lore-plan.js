@@ -189,6 +189,18 @@ export function loreEntryFields(entry, index = 0) {
 }
 
 const COMMON_KEYS = new Set(['and', 'the', 'you', 'we', 'they', 'thing', 'person', 'อยู่', 'คน', 'เป็น', 'ที่', 'และ', 'หรือ', 'แล้ว']);
+const BROAD_THAI_KEYS = new Set(['กรง', 'ชื่อ', 'หู', 'ตา', 'มือ', 'หน้า', 'ใจ', 'ตัว', 'คน', 'งาน', 'หาง', 'ผู้ติดเชื้อ', 'เลือด']);
+
+/** Flag Thai primary keys that can fire on their own. Accept draft or World Info fields. */
+export function findRiskyThaiKeys(entry) {
+    const secondary = normalizeKeys(entry.secondary ?? entry.keysecondary);
+    const gated = entry.logic !== undefined ? entry.logic === 'and_any'
+        : entry.selective === true && [undefined, 0, 3].includes(entry.selectiveLogic);
+    if (gated && secondary.length) return [];
+    return normalizeKeys(entry.primary ?? entry.key).filter(key =>
+        /^[ก-๙]+$/u.test(key) && /[ก-ฮ]/u.test(key)
+        && (BROAD_THAI_KEYS.has(key) || (key.match(/[ก-ฮ]/gu)?.length ?? 0) <= 3));
+}
 
 function foldedKey(key) {
     return String(key ?? '').normalize('NFC').toLowerCase();
@@ -243,11 +255,14 @@ export function checkLoreKeys(entries, {
             const warnings = [];
             const primary = new Set(normalizeKeys(entry.primary).map(foldedKey));
             const secondary = new Set(normalizeKeys(entry.secondary).map(foldedKey));
+            const riskyThai = new Set(findRiskyThaiKeys(entry));
             for (const key of normalizeKeys([...entry.primary, ...entry.secondary])) {
                 if (isRegexKey(key)) continue;
                 const id = foldedKey(key);
                 if (namesByKey.has(id) || /^(?:\{\{[^{}]+\}\}|\[\[\s*(?:user|char)\s*\]\])$/i.test(key)) {
                     warnings.push({ code: 'loreSpeakerKey', key });
+                } else if (riskyThai.has(key)) {
+                    warnings.push({ code: 'loreBroadPrimary', key });
                 } else if (COMMON_KEYS.has(id) || /^\p{N}+$/u.test(key) || [...key.replace(/\p{M}/gu, '')].length < 3) {
                     warnings.push({ code: entry.logic === 'primary' ? 'loreBroadPrimary' : 'loreBroadKey', key });
                 }

@@ -121,6 +121,33 @@ export function resolveLang(lang, sample = '') {
     return letters > 0 && thai / letters > 0.3 ? 'th' : 'en';
 }
 
+/** Thai prose needs a local call name when the SillyTavern name is Latin-script. */
+export function isCrossScriptPersonaName(name, outputLang) {
+    const text = String(name ?? '');
+    return outputLang === 'th' && /\p{Script=Latin}/u.test(text) && !/\p{Script=Thai}/u.test(text);
+}
+
+export const THAI_CALL_NAME_LABEL = 'ชื่อเรียกในเรื่อง';
+export const THAI_CALL_NAME_REPLY = '@@CALL_NAME';
+const THAI_CALL_NAME_PATTERN = /^[ก-๙]+(?:[ -][ก-๙]+)*$/u;
+
+/** Reuse the call name recorded by a previous Weave or Grow. */
+export function readThaiCallName(coreText) {
+    const line = new RegExp(`^${THAI_CALL_NAME_LABEL}[ \\t]*:[ \\t]*([^\\r\\n—]+)`, 'm');
+    const value = String(coreText ?? '').match(line)?.[1]?.trim() ?? '';
+    return THAI_CALL_NAME_PATTERN.test(value) ? value : '';
+}
+
+/** Extract a first-line call name from replies that may have no CORE block. */
+export function splitThaiCallNameReply(raw) {
+    const text = String(raw ?? '');
+    const header = new RegExp(`^(\\s*(?:(?:\x60{3,}|~{3,})[\\w-]*[ \\t]*\\r?\\n)?[ \\t]*)${THAI_CALL_NAME_REPLY}[ \\t]*\\|([^\\r\\n]*)\\r?\\n`, 'i');
+    const match = text.match(header);
+    const value = match?.[2].trim() ?? '';
+    if (!THAI_CALL_NAME_PATTERN.test(value)) return { text, callName: '' };
+    return { text: match[1] + text.slice(match[0].length), callName: value };
+}
+
 // ---------------------------------------------------------------------------
 // Macro masking. generateRaw() runs substituteParams() over every message, so a
 // literal {{user}} would be swapped for the real name before the model sees it.
@@ -169,6 +196,22 @@ export function fixThaiNameSpacing(text, names = []) {
         out = next;
     }
     return out;
+}
+
+/** Add a boundary around a retained user macro before it expands to a Latin name. */
+export function normalizeMacroSpacingInThai(text) {
+    return String(text ?? '')
+        .replace(/(\p{Script=Thai})(\{\{\s*user\s*\}\})/giu, '$1 $2')
+        .replace(/(\{\{\s*user\s*\}\})(\p{Script=Thai})/giu, '$1 $2');
+}
+
+/** Clean generated prose while keeping same-script macros and spacing behavior. */
+export function tidyGeneratedProse(text, { name, charName, lang, callName, thaiSpacing } = {}) {
+    let out = unmaskMacros(text);
+    const crossScript = isCrossScriptPersonaName(name, lang);
+    if (crossScript && callName) out = out.replace(/\{\{\s*user\s*\}\}/gi, () => callName);
+    if (thaiSpacing) out = fixThaiNameSpacing(out, [name, charName, crossScript ? callName : '']);
+    return crossScript ? normalizeMacroSpacingInThai(out) : out;
 }
 
 // ---------------------------------------------------------------------------
