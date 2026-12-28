@@ -120,10 +120,27 @@
 
 #pw_overlay .pw-foot {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     padding: 10px 14px;
     border-top: 1px solid var(--SmartThemeBorderColor, #444);
+}
+
+#pw_overlay .pw-call-name,
+#pw_overlay .pw-call-name > input,
+#pw_overlay .pw-call-name-save {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
+#pw_overlay .pw-call-name-save {
+    flex: 1 1 100%;
+}
+
+#pw_overlay [data-pw-thai-name][hidden] {
+    display: none;
 }
 
 #pw_overlay .pw-tokens {

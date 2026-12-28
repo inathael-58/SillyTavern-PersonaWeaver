@@ -99,6 +99,8 @@ const state = {
     mode: 'weave',
     target: 'new',
     name: '',
+    callName: '',
+    autoCallName: null, // { name, value } when a reply establishes a Thai call name without editing CORE
     notes: '',
     sections: core.emptySections(),
     loreOn: false,
@@ -348,7 +350,9 @@ function concreteLang() {
 }
 
 function finalText() {
-    return core.assemblePersona(state.sections, concreteLang());
+    const lang = concreteLang();
+    const text = core.assemblePersona(state.sections, lang);
+    return core.isCrossScriptPersonaName(currentPersonaName(), lang) ? core.normalizeMacroSpacingInThai(text) : text;
 }
 
 function tidy(text) {
@@ -357,10 +361,20 @@ function tidy(text) {
     return out;
 }
 
+function generatedProse(name, lang, callName) {
+    const charName = currentCharName();
+    const thaiSpacing = settings().thaiSpacing;
+    return text => core.tidyGeneratedProse(text, { name, charName, lang, callName, thaiSpacing });
+}
+
+function rememberedCallName(name, sections) {
+    return core.readThaiCallName(sections.core) || (state.autoCallName?.name === name ? state.autoCallName.value : '');
+}
+
 function pushHistory(draft) {
     state.history.push({
         sections: { ...state.sections }, lore: lorePlan.copyLoreDraft(state.lore),
-        loreProposals: lorePlan.copyLoreDraft(state.loreProposals), draft,
+        loreProposals: lorePlan.copyLoreDraft(state.loreProposals), autoCallName: state.autoCallName, draft,
     });
     if (state.history.length > 10) state.history.shift();
 }
@@ -442,14 +456,16 @@ function budgetFor(src, base) {
     return isThinking(src) && !thinkingOff(src) ? core.thinkingBudget(base) : base;
 }
 
-async function askBlocks(p, keys, responseLength, task) {
+async function askBlocks(p, keys, responseLength, task, readCallName = false) {
     const raw = await callModel(p, responseLength, task);
-    const parsed = core.parseTagged(raw, keys, { includeEmpty: true });
+    const reply = readCallName ? core.splitThaiCallNameReply(raw) : { text: raw };
+    const parsed = core.parseTagged(reply.text, keys, { includeEmpty: true });
     if (!Object.keys(parsed).length) throw new Error(ui().errFormat);
+    if (reply.callName) parsed.callName = reply.callName;
     return parsed;
 }
 
-function layerPatch(base, parsed, keys, size, { notifyEmpty = false } = {}) {
+function layerPatch(base, parsed, keys, size, { notifyEmpty = false, normalize = tidy } = {}) {
     const { patch, kept } = core.planLayerUpdate(base, parsed, keys, size);
     if (kept.length) {
         const t = ui();
@@ -458,7 +474,7 @@ function layerPatch(base, parsed, keys, size, { notifyEmpty = false } = {}) {
         const t = ui();
         toastr.info(t.layerNoProposal, t.title);
     }
-    return Object.fromEntries(Object.entries(patch).map(([key, text]) => [key, tidy(text)]));
+    return Object.fromEntries(Object.entries(patch).map(([key, text]) => [key, normalize(text)]));
 }
 
 function applyLayerPatch(patch) {
@@ -521,11 +537,16 @@ async function weave(keys) {
         const allWorldNames = withNames && nameSource() !== 'new' ? await worldNamesFor(targetChar()) : '';
         const nameScript = withNames ? nameScriptFor(charCard, allWorldNames) : '';
         const worldNames = core.worldNamesInScript(allWorldNames, nameScript);
+        const lang = concreteLang();
+        const name = currentPersonaName();
+        const callName = state.callName.trim() || rememberedCallName(name, state.sections);
+        const crossScript = core.isCrossScriptPersonaName(name, lang);
         const p = prompts.buildWeavePrompt({
             keys,
-            lang: concreteLang(),
+            lang,
             size,
-            name: state.target === 'new' ? state.name.trim() : personaName(),
+            name,
+            callName,
             notes: state.notes,
             sections: state.sections,
             charCard,
@@ -538,8 +559,15 @@ async function weave(keys) {
         });
         let task = keys.length === 1 ? fmt(t.task_regen, { layer: t['sec_' + keys[0]] }) : t.task_weaveAll;
         if (withNames) task += ` + ${fmt(t.task_names, { n: core.NAMES_PER_BATCH, kind: t['nameSource_' + nameSource()] })}`;
-        const parsed = await askBlocks(p, withNames ? [...keys, 'names'] : keys, keys.length === 1 ? settings().otherTokens : settings().weaveTokens, task);
-        applyLayerPatch(layerPatch(state.sections, parsed, keys, size, { notifyEmpty: true }));
+        const parsed = await askBlocks(p, withNames ? [...keys, 'names'] : keys,
+            keys.length === 1 ? settings().otherTokens : settings().weaveTokens, task, crossScript);
+        const chosen = callName || parsed.callName || core.readThaiCallName(parsed.core);
+        const normalize = crossScript ? generatedProse(name, lang, chosen) : tidy;
+        const patch = layerPatch(state.sections, parsed, keys, size, { notifyEmpty: true, normalize });
+        applyLayerPatch(patch);
+        if (crossScript && !callName && parsed.callName && Object.keys(patch).length) {
+            state.autoCallName = { name, value: parsed.callName };
+        }
         if (withNames && parsed.names) {
             const all = core.parseNameLines(tidy(parsed.names));
             const names = core.keepNamesInScript(all, nameScript);
@@ -729,10 +757,14 @@ async function generateLore() {
         const keywordLanguage = loreKeywordLanguage(lang);
         if (!keywordLanguage) throw new Error(t.loreKeywordCustomRequired);
         const { charCard, cadenceCtx } = await resolveCharContext();
+        const name = personaName();
+        const callName = state.callName.trim() || rememberedCallName(name, state.sections);
+        const crossScript = core.isCrossScriptPersonaName(name, lang);
         const p = prompts.buildLorePrompt({
             lang, keywordLanguage,
             size: sizeNow(),
-            name: personaName(),
+            name,
+            callName,
             notes: state.notes,
             sections: state.sections,
             charCard,
@@ -745,7 +777,8 @@ async function generateLore() {
             onTruncated: () => { truncated = true; },
         });
         if (truncated) throw new Error(t.evidenceErrorTruncated);
-        const reply = lorePlan.parseLoreExpansion(raw);
+        const namedReply = crossScript ? core.splitThaiCallNameReply(raw) : { text: raw };
+        const reply = lorePlan.parseLoreExpansion(namedReply.text);
         if (reply.kind === 'none') {
             toastr.info(t.loreNoProposal, t.title);
             return;
@@ -753,9 +786,11 @@ async function generateLore() {
         if (reply.kind === 'too-many-keys') throw new Error(t.loreTooManyKeys);
         if (reply.kind === 'invalid') throw new Error(t.errFormat);
 
+        const normalize = generatedProse(name, lang, callName || namedReply.callName);
         state.loreProposals = reply.entries.map(entry => ({
-            ...entry, title: tidy(entry.title), content: tidy(entry.content),
+            ...entry, title: normalize(entry.title), content: normalize(entry.content),
         }));
+        if (crossScript && !callName && namedReply.callName) state.autoCallName = { name, value: namedReply.callName };
     });
 }
 
@@ -982,8 +1017,11 @@ function loreChecks(source) {
         primary: lorePlan.normalizeKeys(entry.key),
         secondary: lorePlan.normalizeKeys(entry.keysecondary),
     })) : null;
+    const name = personaName();
+    const names = [name, name1, currentCharName()];
+    if (core.isCrossScriptPersonaName(name, concreteLang())) names.push(state.callName, rememberedCallName(name, state.sections));
     return lorePlan.checkLoreKeys([...state.lore, ...state.loreProposals], {
-        names: [personaName(), name1, currentCharName()],
+        names,
         texts: [state.notes, state.premise, ...Object.values(state.sections)],
         bookEntries: reviewedEntries ?? (snapshot && snapshot.source === source ? snapshot.entries : []),
     });
@@ -1115,6 +1153,8 @@ function captureReviewContext(kind) {
     const evidence = core.buildEvidenceWindow(chat, { msgCount: state.msgCount });
     const author = identity();
     const lang = concreteLang();
+    const explicitCallName = grow && seed.name === currentPersonaName() ? state.callName : '';
+    const callName = grow ? explicitCallName.trim() || rememberedCallName(seed.name, seed.sections) : '';
     const signature = JSON.stringify([
         reviewContextVersion, user_avatar, name1,
         active ? power_user.persona_description : null,
@@ -1122,9 +1162,9 @@ function captureReviewContext(kind) {
         focus, state.msgCount, evidence.byId, evidence.sources,
         charSel(), card?.avatar, card?.name, card?.description, card?.personality, card?.scenario,
         card?.data?.extensions?.world, state.breakRole, state.useCadence, author, state.notes,
-        sizeNow(), size, lang, settings().thaiSpacing,
+        sizeNow(), size, lang, callName, settings().thaiSpacing,
     ]);
-    return { seed, evidence, focus, size, author, lang, signature };
+    return { seed, evidence, focus, size, author, lang, explicitCallName, callName, signature };
 }
 
 function requireCurrentReview(kind, signature) {
@@ -1137,7 +1177,7 @@ async function requestEvidenceReview(kind) {
     await run(async () => {
         const t = ui();
         const grow = kind === 'grow';
-        const { seed, evidence, focus, size, author, lang, signature } = captureReviewContext(kind);
+        const { seed, evidence, focus, size, author, lang, explicitCallName, callName, signature } = captureReviewContext(kind);
         if (!hasSections(seed.sections)) throw new Error(t.evolveNeedPersona);
         if (!evidence.text && !focus) throw new Error(grow ? t.growNeedStory : t.mineNoChat);
 
@@ -1145,7 +1185,7 @@ async function requestEvidenceReview(kind) {
         requireCurrentReview(kind, signature);
         const buildPrompt = grow ? prompts.buildGrowPrompt : prompts.buildEvolvePrompt;
         const p = buildPrompt({
-            ...author, lang, size, name: seed.name, sections: seed.sections,
+            ...author, lang, size, name: seed.name, callName, sections: seed.sections,
             transcript: evidence.text, focus, charCard, cadenceCtx, notes: state.notes,
         });
         const task = grow ? fmt(t.task_grow, { name: seed.name, size: t['sizeShort_' + size] }) : t.task_evolve;
@@ -1159,7 +1199,9 @@ async function requestEvidenceReview(kind) {
             beforeRecord: () => requireCurrentReview(kind, signature),
         });
         requireCurrentReview(kind, signature);
-        const result = core.validateEvidenceReply(raw, { byId: evidence.byId, hasFocus: Boolean(focus), truncated });
+        const crossScript = grow && core.isCrossScriptPersonaName(seed.name, lang);
+        const namedReply = crossScript ? core.splitThaiCallNameReply(raw) : { text: raw };
+        const result = core.validateEvidenceReply(namedReply.text, { byId: evidence.byId, hasFocus: Boolean(focus), truncated });
         if (result.status === 'error') {
             state[kind] = null;
             const reason = {
@@ -1175,9 +1217,12 @@ async function requestEvidenceReview(kind) {
             return;
         }
 
+        const chosen = callName || namedReply.callName || core.readThaiCallName(result.sections.core?.text);
+        const normalize = crossScript ? generatedProse(seed.name, lang, chosen) : tidy;
         state[kind] = {
             seed, size, signature, evidence, focus, claims: result.claims,
-            proposals: core.planEvidenceReview(result, seed.sections, size, tidy),
+            explicitCallName, autoCallName: crossScript && !explicitCallName.trim() ? chosen : '',
+            proposals: core.planEvidenceReview(result, seed.sections, size, normalize),
             selected: {},
             title: grow ? core.cleanStageTitle(tidy(result.title)) : '',
             summary: tidy(result.summary),
@@ -1249,10 +1294,12 @@ function openGrown() {
     const accepted = core.selectedEvidencePatch(g.proposals, g.selected);
     if (!Object.keys(accepted).length) return;
 
-    pushHistory({ target: state.target, name: state.name, branch: state.branch, size: sizeNow() });
+    pushHistory({ target: state.target, name: state.name, callName: state.callName, branch: state.branch, size: sizeNow() });
     state.sections = core.applyPatch(g.seed.sections, accepted);
     state.target = 'new';
     state.name = g.seed.name;
+    state.callName = g.explicitCallName;
+    state.autoCallName = g.autoCallName ? { name: g.seed.name, value: g.autoCallName } : null;
     state.branch = { title: g.title, fromName: g.seed.name, fromAvatar: g.seed.avatar ?? '', lorebook: g.seed.lorebook ?? '' };
     state.lore = [];
     state.loreProposals = [];
@@ -1279,6 +1326,7 @@ function undo() {
     state.sections = last.sections;
     state.lore = last.lore;
     state.loreProposals = last.loreProposals;
+    state.autoCallName = last.autoCallName;
     clearLoreResolutions();
     if (last.draft) {
         const { size, ...draft } = last.draft;
@@ -1538,7 +1586,13 @@ async function save() {
                 || !core.changedKeys(core.parsePersona(activeText), state.sections).length);
             let text = preserveText ? activeText : finalText();
             if (!text.trim()) throw new Error(t.nothingToSave);
-            if (!preserveText && settings().thaiSpacing) text = core.fixThaiNameSpacing(text, [name, currentCharName()]);
+            if (!preserveText) {
+                text = core.spacePersonaProse(text, {
+                    name, charName: currentCharName(), lang: concreteLang(),
+                    callName: state.callName.trim() || rememberedCallName(name, state.sections),
+                    thaiSpacing: settings().thaiSpacing,
+                });
+            }
 
             const key = saveContextKey();
             const saved = state.loreOn ? await saveLoreDraft(key) : null;
@@ -1875,6 +1929,17 @@ function nameBlock(dis) {
 </div>`;
 }
 
+function showThaiCallName() {
+    return core.isCrossScriptPersonaName(currentPersonaName(), concreteLang());
+}
+
+function refreshThaiNameHints() {
+    const root = document.getElementById('pw_overlay');
+    if (!root) return;
+    const hidden = !showThaiCallName();
+    for (const element of root.querySelectorAll?.('[data-pw-thai-name]') ?? []) element.hidden = hidden;
+}
+
 function weaveBody(dis) {
     const t = ui();
     const lang = settings().lang;
@@ -1890,6 +1955,11 @@ ${roleNotice(dis)}
 ${genderRow(dis)}
 <label class="pw-inline pw-small">${esc(t.langLabel)}
   <select class="text_pole" data-field="lang" ${dis}>${langOption('auto', t.langAutoBot)}${langOption('th', t.langTh)}${langOption('en', t.langEn)}</select>
+</label>
+<label class="pw-field pw-call-name" data-pw-thai-name ${showThaiCallName() ? '' : 'hidden'}>
+  <span class="pw-field-label">${esc(t.callNameLabel)}</span>
+  <input class="text_pole" data-field="callName" value="${esc(state.callName)}" placeholder="${esc(t.callNamePlaceholder)}" aria-describedby="pw_call_name_hint" ${dis}>
+  <small class="pw-hint" id="pw_call_name_hint">${esc(t.callNameHint)}</small>
 </label>
 ${isFreshChat() && state.target === 'new' ? `<div class="pw-hint pw-fresh"><i class="fa-solid fa-seedling"></i> ${esc(t.freshHint)}</div>` : ''}`;
 
@@ -2163,6 +2233,7 @@ function layout() {
     <button class="menu_button" data-act="undo" title="${esc(t.undo)}" ${state.busy || !state.history.length ? 'disabled' : ''}><i class="fa-solid fa-rotate-left"></i></button>
     <button class="menu_button" data-act="copy" title="${esc(t.copy)}" ${dis}><i class="fa-regular fa-copy"></i></button>
     <button class="menu_button pw-primary" data-act="save" ${dis}><i class="fa-solid fa-floppy-disk"></i> ${esc(state.target === 'new' ? t.saveNew : t.saveActive)}</button>
+    <small class="pw-hint pw-call-name-save" data-pw-thai-name ${showThaiCallName() ? '' : 'hidden'}>${esc(t.callNameSaveHint)}</small>
   </div>
 </div>`;
 }
@@ -2339,11 +2410,12 @@ async function checkForNewVersion(force = false) {
 }
 
 function stashDraft() {
-    const hasWork = state.notes.trim() || state.premise.trim() || state.name.trim() || hasSections() || state.lore.length || state.loreProposals.length || state.ideas.length || state.growFocus.trim();
+    const hasWork = state.notes.trim() || state.premise.trim() || state.name.trim() || state.callName.trim() || hasSections() || state.lore.length || state.loreProposals.length || state.ideas.length || state.growFocus.trim();
     if (!hasWork) return;
     try {
         sessionStorage.setItem(DRAFT_KEY, JSON.stringify({
-            mode: state.mode, target: state.target, name: state.name, notes: state.notes, freedom: state.freedom,
+            mode: state.mode, target: state.target, name: state.name, callName: state.callName, notes: state.notes, freedom: state.freedom,
+            autoCallName: state.autoCallName,
             premise: state.premise, gender: state.gender, pronouns: state.pronouns, names: state.names, nameInfo: state.nameInfo,
             sections: state.sections, loreOn: state.loreOn, lore: lorePlan.copyLoreDraft(state.lore), charSel: state.charSel, ideas: state.ideas, open: Boolean(document.getElementById('pw_overlay')),
             loreProposals: lorePlan.copyLoreDraft(state.loreProposals),
@@ -2363,6 +2435,8 @@ function restoreDraft() {
     state.target = draft.target === 'active' ? 'active' : 'new';
     state.freedom = core.freedomKey(draft.freedom, settings().freedom);
     state.name = String(draft.name ?? '');
+    state.callName = typeof draft.callName === 'string' ? draft.callName : '';
+    state.autoCallName = typeof draft.autoCallName?.name === 'string' && typeof draft.autoCallName?.value === 'string' ? draft.autoCallName : null;
     state.notes = String(draft.notes ?? '');
     state.premise = String(draft.premise ?? '');
     state.gender = ['female', 'male', 'nonbinary'].includes(draft.gender) ? draft.gender : '';
@@ -2483,6 +2557,7 @@ function onInput(event) {
         state.name = el.value;
         refreshMeaningCard();
     }
+    else if (field === 'callName') state.callName = el.value;
     else if (field === 'notes') state.notes = el.value;
     else if (field === 'premise') state.premise = el.value;
     else if (field === 'nameMeaning' || field === 'nameGimmick') {
@@ -2515,6 +2590,7 @@ function onInput(event) {
         } else if (prop === 'title' || prop === 'content') entry[prop] = el.value;
     } else return;
 
+    refreshThaiNameHints();
     refreshLoreChecks();
     refreshTokens();
 }
@@ -2772,10 +2848,12 @@ jQuery(() => {
         reviewContextVersion++;
         checkForNewVersion();
         if (state.evolve || state.grow) render();
+        else refreshThaiNameHints();
     });
     if (event_types.PERSONA_UPDATED) eventSource.on(event_types.PERSONA_UPDATED, () => {
         reviewContextVersion++;
         if (state.evolve || state.grow) render();
+        else refreshThaiNameHints();
     });
     eventSource.on('cadence:preflight_saved', () => {
         reviewContextVersion++;

@@ -14,7 +14,7 @@ const entryPoint = await readFile(new URL('../index.js', import.meta.url), 'utf8
 const script = entryPoint
     .replace(/^import\s[^;]+;\r?\n/gm, '')
     .replace('import.meta.url', 'extensionUrl')
-    + '\n({ state, onClick, onChange, onInput, requestEvidenceReview, loreDestination, readLoreSnapshot, stageLoreMerge });';
+    + '\n({ state, onClick, onChange, onInput, requestEvidenceReview, loreDestination, readLoreSnapshot, stageLoreMerge, weave, generateLore, stashDraft });';
 
 const summary = '<<SUMMARY>>The player describes the key.<</SUMMARY>>';
 const block = (tag, text) => '<<' + tag + '>>\n' + text + '\n<</' + tag + '>>\n';
@@ -165,7 +165,7 @@ function harness({
             },
         },
     };
-    const { state, onClick, onChange, onInput, requestEvidenceReview, loreDestination, readLoreSnapshot, stageLoreMerge } = runInNewContext(script, ctx);
+    const { state, onClick, onChange, onInput, requestEvidenceReview, loreDestination, readLoreSnapshot, stageLoreMerge, weave, generateLore, stashDraft } = runInNewContext(script, ctx);
     // Register the extension’s real event listeners without mounting unrelated host UI.
     ctx.mountSettings = ctx.registerSlashCommand = ctx.checkForNewVersion = () => {};
     ctx.mountMenu = () => true;
@@ -179,8 +179,104 @@ function harness({
     const change = (field, value) => onChange({ target: { dataset: { field }, value, checked: Boolean(value) } });
     const emit = event => listeners.get(event)();
     const input = (field, value) => onInput({ target: { dataset: { field }, value } });
-    return { ctx, state, click, review, calls, overlay, change, emit, input, requests, writes, bookReads, persisted, effects, avatarsCreated, store, loreDestination, readLoreSnapshot, stageLoreMerge };
+    return { ctx, state, click, review, calls, overlay, change, emit, input, requests, writes, bookReads, persisted, effects, avatarsCreated, store, loreDestination, readLoreSnapshot, stageLoreMerge, weave, generateLore, stashDraft };
 }
+
+test('#44: a legacy draft remembers an automatic Thai call name across later Weave and Lore requests', async () => {
+    const replies = [
+        '@@CALL_NAME | แอสทริด\n' + block('VOICE', '[[user]]พูดตรง'),
+        '@@ENTRY | งานวิจัย | ศูนย์วิจัย\n[[user]]ทำงานกับ[[char]]ที่ศูนย์วิจัย',
+        block('LOOK', '[[user]]สวมเสื้อกาวน์'),
+    ];
+    const app = harness({ draft: { name: 'Astrid Brandt', notes: 'นักวิจัย', loreOn: true }, send: () => replies.shift() });
+    assert.equal(app.state.callName, '');
+    app.change('lang', 'th');
+    assert.match(app.overlay.innerHTML, /data-pw-thai-name\s*>\s*<span[^>]*>In-story call name \(Thai\)/);
+    assert.match(app.overlay.innerHTML, /In external prompts and lorebooks, \{\{user\}\} still expands/);
+
+    await app.weave(['voice']);
+    assert.equal(app.state.sections.voice, 'แอสทริดพูดตรง');
+    await app.generateLore();
+    assert.match(app.calls[1].prompt, /Use exactly "แอสทริด"/);
+    assert.equal(app.state.loreProposals[0].content, 'แอสทริดทำงานกับ{{char}}ที่ศูนย์วิจัย');
+
+    app.input('callName', 'แอสตรีด');
+    await app.weave(['look']);
+    assert.equal(app.state.sections.look, 'แอสตรีดสวมเสื้อกาวน์');
+    app.stashDraft();
+    const restored = harness({ draft: JSON.parse(app.store.get('persona_weaver_draft')) });
+    assert.equal(restored.state.callName, 'แอสตรีด');
+    assert.equal(restored.state.autoCallName.value, 'แอสทริด');
+    assert.equal(restored.state.name, 'Astrid Brandt');
+    restored.change('lang', 'en');
+    assert.match(restored.overlay.innerHTML, /data-pw-thai-name hidden/);
+});
+
+test('#44: Create Persona preserves Latin name boundaries and keeps user macros', async () => {
+    const app = harness({
+        draft: { target: 'new', name: 'Astrid Brandt', charSel: 'umbra.png', sections: {
+            core: 'ชื่อเต็ม Astrid Brandt เป็นนักวิจัย พบ Umbra Unit แล้วพา แอสทริด กลับ\nชื่อเรียกในเรื่อง: “แอสทริด” (Astrid) – ใช้ชื่อนี้',
+            voice: 'พบ{{user}}ที่ศูนย์วิจัย',
+        } },
+        characters: [{ name: 'Umbra Unit', avatar: 'umbra.png' }],
+    });
+    app.change('lang', 'th');
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(app.state.lastError, '');
+    assert.equal(app.avatarsCreated.length, 1);
+    const saved = await app.ctx.fetch('/api/settings/get', {}).then(response => response.json());
+    const { description } = JSON.parse(saved.settings).power_user.persona_descriptions['new-avatar'];
+    assert.match(description, /ชื่อเต็ม Astrid Brandt เป็นนักวิจัย พบ Umbra Unit แล้วพาแอสทริดกลับ/);
+    assert.match(description, /พบ \{\{user\}\} ที่ศูนย์วิจัย/);
+});
+
+test('#44: Lorebook accepts formatted or invalid call-name metadata before a valid entry', async () => {
+    for (const [candidate, expected, description] of [
+        ['“แอน-มารี” (Anne-Marie)', 'แอน-มารี', 'พบแอน-มารีที่ศูนย์วิจัย'],
+        ['Anne-Marie', '', 'พบ {{user}} ที่ศูนย์วิจัย'],
+    ]) {
+        const app = harness({
+            draft: { target: 'new', name: 'Anne-Marie', notes: 'นักวิจัย', loreOn: true, sections: { core: 'ทำงานในศูนย์วิจัย' } },
+            raw: `@@CALL_NAME | ${candidate}\n@@ENTRY | งานวิจัย | ศูนย์วิจัย\n@@AND_ANY | ห้องทดลอง\nพบ[[user]]ที่ศูนย์วิจัย`,
+        });
+        app.change('lang', 'th');
+        app.click('loreGen');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(app.state.lastError, '');
+        assert.equal(app.state.autoCallName?.value ?? '', expected);
+        assert.equal(app.state.loreProposals[0].content, description);
+        app.click('loreAdd:0');
+        await confirmStepFour(app);
+        app.click('save');
+        await new Promise(resolve => setImmediate(resolve));
+
+        assert.equal(app.state.lastError, '');
+        assert.equal(app.writes.length, 1);
+        assert.equal(app.persisted['PW - Anne-Marie'].entries[0].content, description);
+        assert.deepEqual(app.persisted['PW - Anne-Marie'].entries[0].keysecondary, ['ห้องทดลอง']);
+        const saved = await app.ctx.fetch('/api/settings/get', {}).then(response => response.json());
+        assert.equal(JSON.parse(saved.settings).power_user.persona_descriptions['new-avatar'].lorebook, 'PW - Anne-Marie');
+    }
+});
+
+test('#44: Grow carries the automatic Thai call name into the new draft without renaming it', async () => {
+    const raw = '@@CALL_NAME | แอสทริด\n'
+        + block('TENSION', '[[user]]ไว้ใจให้เขาเก็บกุญแจ')
+        + evidence('tension | change | m4 | The player expressly trusts him with the key')
+        + block('TITLE', 'กุญแจแห่งความไว้ใจ') + summary;
+    const app = harness({ draft: { name: 'Astrid Brandt', mode: 'evolve', evolveKind: 'grow', sections: seed }, raw });
+    app.state.growFrom = 'draft';
+    app.change('lang', 'th');
+    await app.review('grow');
+    assert.equal(app.state.grow.proposals.tension.text, 'แอสทริดไว้ใจให้เขาเก็บกุญแจ');
+    app.click('growSelect:tension');
+    app.click('growOpen');
+    assert.equal(app.state.sections.tension, 'แอสทริดไว้ใจให้เขาเก็บกุญแจ');
+    assert.equal(app.state.autoCallName.value, 'แอสทริด');
+    assert.equal(app.state.name, 'Astrid Brandt');
+});
 
 test('A07: Evolve displays a Moment and full source without enabling application', async () => {
     const context = '<b>Keep the key for tonight.</b>';
