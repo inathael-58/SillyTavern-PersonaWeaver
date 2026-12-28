@@ -25,6 +25,33 @@ test('#44: detect Latin names in Thai and preserve the same-script macro path', 
     assert.equal(normalizeMacroSpacingInThai('ก{{USER}}ข {{user}} ค\n{{user}}!'), 'ก {{USER}} ข {{user}} ค\n{{user}}!');
 });
 
+test('#44: Thai prose keeps boundaries around retained Latin names', () => {
+    const options = { name: 'Astrid Brandt', charName: 'Umbra Unit', lang: 'th', callName: 'แอสทริด', thaiSpacing: true };
+    const prose = 'ชื่อเต็ม Astrid Brandt เป็นนักวิจัย พบ Umbra Unit แล้วพา แอสทริด กลับ';
+    assert.equal(tidyGeneratedProse(prose, options), 'ชื่อเต็ม Astrid Brandt เป็นนักวิจัย พบ Umbra Unit แล้วพาแอสทริดกลับ');
+});
+
+test('#44: read Thai call names with optional formatting and keep internal hyphens', () => {
+    const variants = [
+        ['"แอสทริด"', 'แอสทริด'],
+        ["'แอสทริด' - ใช้ชื่อนี้", 'แอสทริด'],
+        ['“แอสทริด” – ใช้ชื่อนี้', 'แอสทริด'],
+        ['แอสทริด (Astrid) — ใช้ชื่อนี้', 'แอสทริด'],
+        ['แอน-มารี - ใช้ชื่อนี้', 'แอน-มารี'],
+        ['Astrid', ''],
+    ];
+    const lore = '@@ENTRY | งานวิจัย | ศูนย์วิจัย\nแอสทริดเป็นนักวิจัย';
+    for (const [candidate, expected] of variants) {
+        assert.equal(readThaiCallName(`ชื่อเรียกในเรื่อง: ${candidate}`), expected, candidate);
+        const reply = splitThaiCallNameReply(`\`\`\`text\n@@CALL_NAME | ${candidate}\n${lore}\n\`\`\``);
+        assert.equal(reply.callName, expected, candidate);
+        assert.equal(parseLoreExpansion(reply.text).kind, 'entries', candidate);
+        assert.equal(reply.text, `\`\`\`text\n${lore}\n\`\`\``);
+    }
+    assert.deepEqual(splitThaiCallNameReply('@@CALL_NAME |\n' + lore), { text: lore, callName: '' });
+    assert.deepEqual(splitThaiCallNameReply('@@CALL_NAME | "แอสทริด"'), { text: '', callName: 'แอสทริด' });
+});
+
 test('#44: full Weave, scoped Weave, Grow and Lore agree on the Thai call name', () => {
     const input = { lang: 'th', name: 'Astrid Brandt', notes: '[[user]] เป็นนักวิจัย' };
     const known = { ...input, callName: 'แอสทริด' };

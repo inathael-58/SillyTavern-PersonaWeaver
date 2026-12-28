@@ -212,6 +212,55 @@ test('#44: a legacy draft remembers an automatic Thai call name across later Wea
     assert.match(restored.overlay.innerHTML, /data-pw-thai-name hidden/);
 });
 
+test('#44: Create Persona preserves Latin name boundaries and keeps user macros', async () => {
+    const app = harness({
+        draft: { target: 'new', name: 'Astrid Brandt', charSel: 'umbra.png', sections: {
+            core: 'ชื่อเต็ม Astrid Brandt เป็นนักวิจัย พบ Umbra Unit แล้วพา แอสทริด กลับ\nชื่อเรียกในเรื่อง: “แอสทริด” (Astrid) – ใช้ชื่อนี้',
+            voice: 'พบ{{user}}ที่ศูนย์วิจัย',
+        } },
+        characters: [{ name: 'Umbra Unit', avatar: 'umbra.png' }],
+    });
+    app.change('lang', 'th');
+    app.click('save');
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(app.state.lastError, '');
+    assert.equal(app.avatarsCreated.length, 1);
+    const saved = await app.ctx.fetch('/api/settings/get', {}).then(response => response.json());
+    const { description } = JSON.parse(saved.settings).power_user.persona_descriptions['new-avatar'];
+    assert.match(description, /ชื่อเต็ม Astrid Brandt เป็นนักวิจัย พบ Umbra Unit แล้วพาแอสทริดกลับ/);
+    assert.match(description, /พบ \{\{user\}\} ที่ศูนย์วิจัย/);
+});
+
+test('#44: Lorebook accepts formatted or invalid call-name metadata before a valid entry', async () => {
+    for (const [candidate, expected, description] of [
+        ['“แอน-มารี” (Anne-Marie)', 'แอน-มารี', 'พบแอน-มารีที่ศูนย์วิจัย'],
+        ['Anne-Marie', '', 'พบ {{user}} ที่ศูนย์วิจัย'],
+    ]) {
+        const app = harness({
+            draft: { target: 'new', name: 'Anne-Marie', notes: 'นักวิจัย', loreOn: true, sections: { core: 'ทำงานในศูนย์วิจัย' } },
+            raw: `@@CALL_NAME | ${candidate}\n@@ENTRY | งานวิจัย | ศูนย์วิจัย\n@@AND_ANY | ห้องทดลอง\nพบ[[user]]ที่ศูนย์วิจัย`,
+        });
+        app.change('lang', 'th');
+        app.click('loreGen');
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(app.state.lastError, '');
+        assert.equal(app.state.autoCallName?.value ?? '', expected);
+        assert.equal(app.state.loreProposals[0].content, description);
+        app.click('loreAdd:0');
+        await confirmStepFour(app);
+        app.click('save');
+        await new Promise(resolve => setImmediate(resolve));
+
+        assert.equal(app.state.lastError, '');
+        assert.equal(app.writes.length, 1);
+        assert.equal(app.persisted['PW - Anne-Marie'].entries[0].content, description);
+        assert.deepEqual(app.persisted['PW - Anne-Marie'].entries[0].keysecondary, ['ห้องทดลอง']);
+        const saved = await app.ctx.fetch('/api/settings/get', {}).then(response => response.json());
+        assert.equal(JSON.parse(saved.settings).power_user.persona_descriptions['new-avatar'].lorebook, 'PW - Anne-Marie');
+    }
+});
+
 test('#44: Grow carries the automatic Thai call name into the new draft without renaming it', async () => {
     const raw = '@@CALL_NAME | แอสทริด\n'
         + block('TENSION', '[[user]]ไว้ใจให้เขาเก็บกุญแจ')

@@ -131,21 +131,25 @@ export const THAI_CALL_NAME_LABEL = 'ชื่อเรียกในเรื�
 export const THAI_CALL_NAME_REPLY = '@@CALL_NAME';
 const THAI_CALL_NAME_PATTERN = /^[ก-๙]+(?:[ -][ก-๙]+)*$/u;
 
+function normalizeThaiCallName(candidate) {
+    const [name] = candidate.split(/[—–(]|[ \t]+-[ \t]+/u, 1);
+    const value = name.trim().replace(/^["'“”‘’]|["'“”‘’]$/gu, '').trim();
+    return THAI_CALL_NAME_PATTERN.test(value) ? value : '';
+}
+
 /** Reuse the call name recorded by a previous Weave or Grow. */
 export function readThaiCallName(coreText) {
-    const line = new RegExp(`^${THAI_CALL_NAME_LABEL}[ \\t]*:[ \\t]*([^\\r\\n—]+)`, 'm');
-    const value = String(coreText ?? '').match(line)?.[1]?.trim() ?? '';
-    return THAI_CALL_NAME_PATTERN.test(value) ? value : '';
+    const line = new RegExp(`^${THAI_CALL_NAME_LABEL}[ \\t]*:[ \\t]*([^\\r\\n]*)`, 'm');
+    return normalizeThaiCallName(String(coreText ?? '').match(line)?.[1] ?? '');
 }
 
 /** Extract a first-line call name from replies that may have no CORE block. */
 export function splitThaiCallNameReply(raw) {
     const text = String(raw ?? '');
-    const header = new RegExp(`^(\\s*(?:(?:\x60{3,}|~{3,})[\\w-]*[ \\t]*\\r?\\n)?[ \\t]*)${THAI_CALL_NAME_REPLY}[ \\t]*\\|([^\\r\\n]*)\\r?\\n`, 'i');
+    const header = new RegExp(`^(\\s*(?:(?:\x60{3,}|~{3,})[\\w-]*[ \\t]*\\r?\\n)?[ \\t]*)${THAI_CALL_NAME_REPLY}[ \\t]*\\|([^\\r\\n]*)(?:\\r?\\n|$)`, 'i');
     const match = text.match(header);
-    const value = match?.[2].trim() ?? '';
-    if (!THAI_CALL_NAME_PATTERN.test(value)) return { text, callName: '' };
-    return { text: match[1] + text.slice(match[0].length), callName: value };
+    if (!match) return { text, callName: '' };
+    return { text: match[1] + text.slice(match[0].length), callName: normalizeThaiCallName(match[2]) };
 }
 
 // ---------------------------------------------------------------------------
@@ -205,13 +209,24 @@ export function normalizeMacroSpacingInThai(text) {
         .replace(/(\{\{\s*user\s*\}\})(\p{Script=Thai})/giu, '$1 $2');
 }
 
-/** Clean generated prose while keeping same-script macros and spacing behavior. */
-export function tidyGeneratedProse(text, { name, charName, lang, callName, thaiSpacing } = {}) {
-    let out = unmaskMacros(text);
+/** Apply name spacing to generated or edited prose while keeping macros literal. */
+export function spacePersonaProse(text, { name, charName, lang, callName, thaiSpacing } = {}) {
     const crossScript = isCrossScriptPersonaName(name, lang);
-    if (crossScript && callName) out = out.replace(/\{\{\s*user\s*\}\}/gi, () => callName);
-    if (thaiSpacing) out = fixThaiNameSpacing(out, [name, charName, crossScript ? callName : '']);
+    let out = text;
+    if (thaiSpacing) {
+        const names = [crossScript ? callName : name, charName];
+        const compact = lang === 'th' ? names.filter(value => /\p{Script=Thai}/u.test(value) && !/\p{Script=Latin}/u.test(value)) : names;
+        out = fixThaiNameSpacing(out, compact);
+    }
     return crossScript ? normalizeMacroSpacingInThai(out) : out;
+}
+
+/** Restore macros in a model reply and use the chosen Thai call name in its prose. */
+export function tidyGeneratedProse(text, options = {}) {
+    const { name, lang, callName } = options;
+    let out = unmaskMacros(text);
+    if (isCrossScriptPersonaName(name, lang) && callName) out = out.replace(/\{\{\s*user\s*\}\}/gi, () => callName);
+    return spacePersonaProse(out, options);
 }
 
 // ---------------------------------------------------------------------------

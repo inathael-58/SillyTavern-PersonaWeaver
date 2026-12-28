@@ -1586,8 +1586,13 @@ async function save() {
                 || !core.changedKeys(core.parsePersona(activeText), state.sections).length);
             let text = preserveText ? activeText : finalText();
             if (!text.trim()) throw new Error(t.nothingToSave);
-            if (!preserveText && settings().thaiSpacing) text = core.fixThaiNameSpacing(text, [name, currentCharName()]);
-            if (!preserveText && core.isCrossScriptPersonaName(name, concreteLang())) text = core.normalizeMacroSpacingInThai(text);
+            if (!preserveText) {
+                text = core.spacePersonaProse(text, {
+                    name, charName: currentCharName(), lang: concreteLang(),
+                    callName: state.callName.trim() || rememberedCallName(name, state.sections),
+                    thaiSpacing: settings().thaiSpacing,
+                });
+            }
 
             const key = saveContextKey();
             const saved = state.loreOn ? await saveLoreDraft(key) : null;
